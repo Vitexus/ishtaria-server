@@ -1,3 +1,15 @@
+ishtaria-server (0.6.0) unstable; urgency=medium
+
+  * Dialogue memory: the server remembers which dialogue nodes a
+    character has seen (migration 0074), marks the answers already heard
+    (seen) and offers the visited condition to datadisks.
+  * A datadisk's canals cross plain landscape patches, and no wild tree,
+    rock or plant grows in the fields and orchards of a datadisk.
+  * Sleeping residents, stone axe and pickaxe (migration 0073) and a
+    bounded move sequence.
+
+ -- Vítězslav Dvořák <cybervitexus@gmail.com>  Tue, 10 Nov 2026 12:38:13 +0100
+
 ishtaria-server (0.5.0) unstable; urgency=medium
 
   [ Vítězslav Dvořák ]
