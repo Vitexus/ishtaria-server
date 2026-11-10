@@ -87,6 +87,12 @@ pub struct NpcDescriptor {
     /// walks it to the player and lets it stand beside them, instead of jumping to a new place at every list.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub follow: bool,
+    /// Unit direction of the door of the house a sleeping character (`movement.sleeps`) goes to at night.
+    #[serde(skip)]
+    pub door: Option<[f64; 3]>,
+    /// The character is behind its door and is not listed (only set by `walking`).
+    #[serde(skip)]
+    pub indoors: bool,
 }
 
 /// A region around a place where a track plays; clients fade it in and out by distance.
@@ -432,10 +438,13 @@ async fn build(
             .map(|prop| prop.position)
             .collect(),
     );
+    // No wild tree, rock or plant stands in a field or orchard of a datadisk, with or without a landscape patch.
+    movement::set_fields(format!("{seed}:{heightmap}"), built.fields);
     let colliders = built.colliders;
     let built_bridges = built.bridges;
     let farms = built.farms;
-    let npcs = npc_descriptors(&story, &sites, terrain.as_ref());
+    let mut npcs = npc_descriptors(&story, &sites, terrain.as_ref());
+    assign_doors(&mut npcs, &props);
     let spawn = find_spawn(&story, &sites, &colliders, &npcs, terrain.as_ref(), &seed);
     let areas = area_descriptors(&story, &sites);
     movement::set_wildlife(
@@ -562,6 +571,11 @@ pub fn area_descriptors(story: &Story, sites: &HashMap<String, Placed>) -> Vec<A
         .collect()
 }
 
+/// The door of a sleeper of a doorstep (tag `doorstep`: the home of a household or a village house): its own place.
+fn doorstep_door(tags: &[String], sleeps: bool, site: [f64; 3]) -> Option<[f64; 3]> {
+    (sleeps && tags.iter().any(|tag| tag == "doorstep")).then_some(site)
+}
+
 pub fn npc_descriptors(
     story: &Story,
     sites: &HashMap<String, Placed>,
@@ -634,9 +648,54 @@ pub fn npc_descriptors(
             unlocked_eggs: Vec::new(),
             health: None,
             follow: false,
+            // A character of a doorstep (tag `doorstep`: the home of a household) goes in at its own doorstep.
+            door: doorstep_door(
+                &npc.tags,
+                npc.movement
+                    .as_ref()
+                    .is_some_and(|movement| movement.sleeps),
+                site.direction,
+            ),
+            indoors: false,
         });
     }
     npcs
+}
+
+/// Houses (a disk's `buildings`, or a kit model named house) a sleeping character may call home, and how far from it they may stand.
+const DOOR_RADIUS_M: f64 = 80.0;
+const DOOR_CHOICES: usize = 12;
+
+/// Gives each sleeper (`movement.sleeps`) without a doorstep the door of a house near where it was put: one of the nearest few, taken by a hash
+/// of its id, so that nothing is authored and every process agrees. A sleeper without a house near it stays out all night.
+pub fn assign_doors(npcs: &mut [NpcDescriptor], props: &[super::settlements::WorldProp]) {
+    let houses: Vec<&super::settlements::WorldProp> = props
+        .iter()
+        .filter(|prop| prop.id.contains("#building") || prop.model.contains("house"))
+        .collect();
+    for npc in npcs
+        .iter_mut()
+        .filter(|npc| npc.door.is_none() && npc.movement.as_ref().is_some_and(|m| m.sleeps))
+    {
+        let apart = |prop: &&super::settlements::WorldProp| {
+            length(std::array::from_fn(|axis| {
+                prop.position[axis] - npc.position[axis]
+            }))
+        };
+        let mut near: Vec<&super::settlements::WorldProp> = houses
+            .iter()
+            .copied()
+            .filter(|prop| apart(prop) <= DOOR_RADIUS_M)
+            .collect();
+        near.sort_by(|a, b| apart(a).total_cmp(&apart(b)).then(a.id.cmp(&b.id)));
+        near.truncate(DOOR_CHOICES);
+        if near.is_empty() {
+            continue;
+        }
+        let hash = Sha256::digest(format!("ishtaria-door:{}", npc.id).as_bytes());
+        let pick = u32::from_le_bytes(hash[0..4].try_into().unwrap()) as usize % near.len();
+        npc.door = Some(crate::movement::unit(near[pick].position));
+    }
 }
 
 /// The character as it is at `now_ms`: a walking one gets its route and stands where the route puts it.
@@ -647,6 +706,7 @@ pub fn walking(
     npc: &NpcDescriptor,
     now_ms: i64,
     pause: Option<&Pause>,
+    solar_shift_s: f64,
 ) -> NpcDescriptor {
     let Some(movement) = &npc.movement else {
         return npc.clone();
@@ -654,10 +714,31 @@ pub fn walking(
     let (clock, standing) = pause.map_or((now_ms, false), |pause| pause.clock(now_ms));
     let offset = pause.map_or(0, |pause| pause.offset_ms(now_ms)) as f64;
     let home = crate::movement::unit(npc.position);
-    let route = super::walking::route(ground, &npc.id, home, npc.site, movement, clock);
+    let schedule = npc
+        .door
+        .filter(|_| movement.sleeps)
+        .map(|door| super::walking::Schedule {
+            door,
+            solar_shift_s,
+        });
+    let route = super::walking::route(
+        ground,
+        &npc.id,
+        home,
+        npc.site,
+        movement,
+        clock,
+        schedule.as_ref(),
+    );
     let mut here = npc.clone();
     if route.is_empty() {
         return here;
+    }
+    // Everything of the route lies at the door: the character is inside and is not listed.
+    if let Some(plan) = &schedule {
+        here.indoors = route
+            .iter()
+            .all(|[_, x, y, z]| arc_between(crate::movement::unit([*x, *y, *z]), plan.door) < 0.5);
     }
     here.position = super::walking::position_at(&route, npc.position, clock);
     here.wander = Some(if standing {
@@ -674,6 +755,19 @@ pub fn walking(
             .collect()
     });
     here
+}
+
+fn arc_between(first: [f64; 3], second: [f64; 3]) -> f64 {
+    RADIUS * crate::movement::dot(first, second).clamp(-1.0, 1.0).acos()
+}
+
+/// Seconds the world's solar clock is turned by the Day and Night spells.
+async fn solar_shift(state: &AppState) -> f64 {
+    sqlx::query_scalar::<_, i64>("SELECT solar_offset_seconds FROM worlds WHERE id = $1")
+        .bind(state.world_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0) as f64
 }
 
 /// How far ahead the route of a character that stands in a conversation reaches.
@@ -757,7 +851,18 @@ pub async fn position_now(state: &AppState, npc: &NpcDescriptor) -> NpcDescripto
     match movement::terrain(state).await {
         Ok(terrain) => {
             let pauses = pauses(state).await;
-            walking(&*terrain, npc, movement::unix_now_ms(), pauses.get(&npc.id))
+            let shift = if npc.door.is_some() {
+                solar_shift(state).await
+            } else {
+                0.0
+            };
+            walking(
+                &*terrain,
+                npc,
+                movement::unix_now_ms(),
+                pauses.get(&npc.id),
+                shift,
+            )
         }
         Err(_) => npc.clone(),
     }
@@ -930,6 +1035,11 @@ pub async fn npcs_near(
     } else {
         HashMap::new()
     };
+    let shift = if near.iter().any(|npc| npc.door.is_some()) {
+        solar_shift(state).await
+    } else {
+        0.0
+    };
     let egg_ctx = match player_id {
         Some(id) if !world.story.easter_eggs.is_empty() => {
             super::eggs::EggContext::load(state, id).await.ok()
@@ -973,7 +1083,7 @@ pub async fn npcs_near(
         .filter(|npc| hidden_role.as_deref() != Some(npc.id.as_str()))
         .map(|npc| {
             let mut described = match &terrain {
-                Some(terrain) => walking(&**terrain, npc, now, pauses.get(&npc.id)),
+                Some(terrain) => walking(&**terrain, npc, now, pauses.get(&npc.id), shift),
                 None => npc.clone(),
             };
             if let Some(ctx) = &egg_ctx {
@@ -986,6 +1096,8 @@ pub async fn npcs_near(
             }
             described
         })
+        // A sleeper behind its door is not there to be seen (or talked to) until it comes out again.
+        .filter(|npc| !npc.indoors)
         .collect();
     if let (Some(companion_id), Some(player)) = (escort_companion, player_pos) {
         if hidden_role.as_deref() != Some(companion_id) {
@@ -1270,4 +1382,97 @@ pub fn distance(player: [f64; 3], npc: &NpcDescriptor) -> f64 {
 #[cfg(test)]
 pub async fn reset_cache() {
     *WORLD.lock().await = None;
+}
+
+#[cfg(test)]
+mod door_tests {
+    use super::*;
+    use crate::story::settlements::WorldProp;
+
+    fn house(id: &str, east_m: f64) -> WorldProp {
+        WorldProp {
+            id: id.into(),
+            model: "zeroad.pers_house_a".into(),
+            position: [RADIUS + 1.0, east_m, 0.0],
+            yaw: 0.0,
+            scale_m: 1.0,
+            scale_xyz: None,
+            vehicle: None,
+            visible_m: None,
+            readable: false,
+        }
+    }
+
+    fn sleeper(id: &str, sleeps: bool) -> NpcDescriptor {
+        NpcDescriptor {
+            id: id.into(),
+            name_key: String::new(),
+            character: String::new(),
+            model: None,
+            position: [RADIUS + 1.0, 0.0, 0.0],
+            yaw: 0.0,
+            scale_m: 1.0,
+            portrait: None,
+            shop: None,
+            movement: Some(crate::story::disk::Movement {
+                kind: crate::story::disk::MovementKind::Wander,
+                radius_m: 25.0,
+                speed_m_s: 1.0,
+                pause_s: 6.0,
+                waypoints: Vec::new(),
+                phase_s: 0.0,
+                follow: None,
+                sleeps,
+            }),
+            site: [1.0, 0.0, 0.0],
+            wander: None,
+            unlocked_eggs: Vec::new(),
+            health: None,
+            follow: false,
+            door: None,
+            indoors: false,
+        }
+    }
+
+    #[test]
+    fn a_sleeper_of_a_doorstep_goes_in_at_its_own_place() {
+        let site = [1.0, 0.0, 0.0];
+        let tags = vec!["doorstep".to_owned()];
+        assert_eq!(doorstep_door(&tags, true, site), Some(site));
+        assert_eq!(doorstep_door(&tags, false, site), None, "it must sleep");
+        assert_eq!(doorstep_door(&[], true, site), None, "it needs a doorstep");
+    }
+
+    #[test]
+    fn a_sleeper_gets_the_door_of_a_house_near_it_and_the_same_one_every_time() {
+        let props = vec![
+            house("h1", 10.0),
+            house("h2", 30.0),
+            house("far", 500.0),
+            WorldProp {
+                model: "kenney.fence".into(),
+                ..house("fence", 2.0)
+            },
+        ];
+        let mut npcs = vec![
+            sleeper("a", true),
+            sleeper("b", true),
+            sleeper("awake", false),
+        ];
+        assign_doors(&mut npcs, &props);
+        let mut again = vec![sleeper("a", true)];
+        assign_doors(&mut again, &props);
+        let door = npcs[0].door.expect("a house stands near");
+        assert_eq!(Some(door), again[0].door, "the same door every time");
+        let east = |door: [f64; 3]| door[1] * (RADIUS + 1.0);
+        assert!([10.0, 30.0]
+            .iter()
+            .any(|metres| (east(door) - metres).abs() < 0.5));
+        assert!(npcs[1].door.is_some());
+        assert!(npcs[2].door.is_none(), "only sleepers get a door");
+        // Without a house within reach nobody has one.
+        let mut lonely = vec![sleeper("a", true)];
+        assign_doors(&mut lonely, &props[2..3]);
+        assert!(lonely[0].door.is_none());
+    }
 }

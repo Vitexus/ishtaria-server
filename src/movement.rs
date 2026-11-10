@@ -378,6 +378,19 @@ fn patch_covers(direction: [f64; 3]) -> bool {
     })
 }
 
+/// Whether a datadisk's river or canal runs through the patch here: a patch without a clearing mask (no streets,
+/// houses or fields of its own) is plain ground such as a water-hole, and the canals of the disk cross it instead
+/// of breaking off at its edge.
+fn patch_lets_rivers_through(direction: [f64; 3]) -> bool {
+    PATCHES.read().is_ok_and(|stored| {
+        stored
+            .1
+            .iter()
+            .find(|patch| patch.project(direction).is_some())
+            .is_some_and(|patch| patch.clear.is_none())
+    })
+}
+
 /// The water surface of a patch in a direction (absolute metres), when its mask says water.
 pub(crate) fn patch_water(direction: [f64; 3]) -> Option<f64> {
     let stored = PATCHES.read().ok()?;
@@ -606,6 +619,70 @@ pub(super) fn set_trails(key: String, points: Vec<[f64; 3]>) {
         *stored = (key, cells);
         TRAIL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// A plot of a passable building of a datadisk (a field or an orchard): a rectangle on the ground in metres from the
+/// planet's centre, with its two axes. No wild tree, rock or plant stands in it.
+#[derive(Clone, Debug)]
+pub struct FieldPlot {
+    pub centre: [f64; 3],
+    pub width_axis: [f64; 3],
+    pub depth_axis: [f64; 3],
+    pub half_width_m: f64,
+    pub half_depth_m: f64,
+}
+
+type FieldCells = HashMap<(i64, i64, i64), Vec<FieldPlot>>;
+static FIELDS: std::sync::LazyLock<std::sync::RwLock<(String, FieldCells)>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new((String::new(), FieldCells::new())));
+/// Cell of the field index; a plot reaches at most half a diagonal of 100 x 100 m, 71 m, into the next cell.
+const FIELD_CELL_M: f64 = 100.0;
+
+fn field_cell(point: [f64; 3]) -> (i64, i64, i64) {
+    (
+        (point[0] / FIELD_CELL_M).floor() as i64,
+        (point[1] / FIELD_CELL_M).floor() as i64,
+        (point[2] / FIELD_CELL_M).floor() as i64,
+    )
+}
+
+pub(super) fn set_fields(key: String, plots: Vec<FieldPlot>) {
+    let mut cells = FieldCells::new();
+    for plot in plots {
+        cells.entry(field_cell(plot.centre)).or_default().push(plot);
+    }
+    if let Ok(mut stored) = FIELDS.write() {
+        *stored = (key, cells);
+    }
+}
+
+/// Whether a point (metres from the planet's centre, on the ground) lies inside a field or orchard of a datadisk.
+fn field_cleared(point: [f64; 3]) -> bool {
+    let Ok(stored) = FIELDS.read() else {
+        return false;
+    };
+    if stored.1.is_empty() {
+        return false;
+    }
+    let (cx, cy, cz) = field_cell(point);
+    for dx in -1..=1 {
+        for dy in -1..=1 {
+            for dz in -1..=1 {
+                let Some(plots) = stored.1.get(&(cx + dx, cy + dy, cz + dz)) else {
+                    continue;
+                };
+                if plots.iter().any(|plot| {
+                    let offset: [f64; 3] =
+                        std::array::from_fn(|axis| point[axis] - plot.centre[axis]);
+                    dot(offset, plot.width_axis).abs() <= plot.half_width_m
+                        && dot(offset, plot.depth_axis).abs() <= plot.half_depth_m
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Whether a point (metres from the planet's centre, on the ground) lies within `reach` metres of a road or footpath.
@@ -2046,6 +2123,13 @@ impl WalkingTerrain {
         // lies at -3 m on dry steppe); only over the coarse sea is its ground below sea level under water.
         // The client's `_detail_water_km` keeps the same rule, so there is no water the player cannot see.
         if patch_dry(direction) {
+            // A canal of the datadisk crossing a plain patch (the carve is already in `height`).
+            if patch_lets_rivers_through(direction) {
+                let canal = (disk_river_carve(direction) - RIVER_LEVEL_M).max(0.0);
+                if canal > 0.0 {
+                    return canal;
+                }
+            }
             return if self.environment.biomes[index] == 0 {
                 (-height).max(0.0)
             } else {
@@ -2111,6 +2195,9 @@ impl WalkingTerrain {
         // Below 0 m it is still land unless the coarse cell is the sea (the rule of `water_depth`).
         if patch_dry(direction) {
             let height = self.height(direction);
+            if patch_lets_rivers_through(direction) && disk_river_carve(direction) > RIVER_LEVEL_M {
+                return None;
+            }
             let sea = self.environment.biomes[self.cell_index(direction)] == 0;
             return (height > 0.0 || !sea).then_some(height);
         }
@@ -2147,7 +2234,15 @@ impl WalkingTerrain {
     fn height(&self, direction: [f64; 3]) -> f64 {
         let base = self.strip_height(direction);
         bridge_height(direction).unwrap_or_else(|| {
-            patch_height(direction, base).unwrap_or_else(|| base - self.river_carve(direction))
+            patch_height(direction, base)
+                .map(|ground| {
+                    if patch_lets_rivers_through(direction) {
+                        ground - disk_river_carve(direction)
+                    } else {
+                        ground
+                    }
+                })
+                .unwrap_or_else(|| base - self.river_carve(direction))
         })
     }
 
@@ -2374,7 +2469,7 @@ impl WalkingTerrain {
             return self.place_aquatic(id, point, index, biome, &sample);
         }
         // Streets, houses and fields of a datadisk's city carry no wild trees, rocks, flowers or animals.
-        if patch_cleared(point) {
+        if patch_cleared(point) || field_cleared(point) {
             return None;
         }
         // Reeds grow from the bed of shallow water (and on the bank — handled below).
@@ -3539,6 +3634,9 @@ pub(super) async fn world_memorials(
     Ok(Json(super::survival::memorials(&state, unit(point)).await?))
 }
 
+/// The most a move's sequence may run ahead of the last one the server accepted.
+const MAX_SEQUENCE_JUMP: i64 = 1_000_000;
+
 pub(super) async fn walk(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3572,7 +3670,16 @@ pub(super) async fn walk(
         .bind(player_id).fetch_optional(&mut *transaction).await?
         .ok_or(players::Error::Status(StatusCode::CONFLICT, "player position unavailable"))?;
     let mut moving = false;
-    if sequence > position.sequence.parse::<i64>().unwrap_or(i64::MAX) {
+    let current = position.sequence.parse::<i64>().unwrap_or(i64::MAX);
+    // A sequence far beyond the last one would pin the counter near the top of the range and the character could never move
+    // again; the window is a day of moves at the client's ten a second, lost requests included.
+    if sequence.saturating_sub(current) > MAX_SEQUENCE_JUMP {
+        return Err(players::Error::Status(
+            StatusCode::BAD_REQUEST,
+            "invalid movement intent",
+        ));
+    }
+    if sequence > current {
         let stamina: i32 = sqlx::query_scalar("SELECT stamina FROM players WHERE id = $1")
             .bind(player_id)
             .fetch_one(&mut *transaction)
@@ -5296,6 +5403,91 @@ mod tests {
             ) > 1.0
         });
         assert!(moving, "some animal walks");
+    }
+
+    /// No wild growth stands inside a field or orchard of a datadisk, whether a landscape patch covers it or not.
+    #[test]
+    fn a_field_plot_is_cleared_of_wild_growth() {
+        let _serial = serial();
+        let centre = [RADIUS, 0.0, 0.0];
+        set_fields(
+            "test".to_owned(),
+            vec![FieldPlot {
+                centre,
+                width_axis: [0.0, 1.0, 0.0],
+                depth_axis: [0.0, 0.0, 1.0],
+                half_width_m: 20.0,
+                half_depth_m: 15.0,
+            }],
+        );
+        let at = |width: f64, depth: f64| [centre[0], width, depth];
+        assert!(field_cleared(at(0.0, 0.0)));
+        assert!(field_cleared(at(19.0, -14.0)));
+        assert!(!field_cleared(at(21.0, 0.0)), "beyond the width");
+        assert!(!field_cleared(at(0.0, 16.0)), "beyond the depth");
+        assert!(!field_cleared(at(250.0, 0.0)), "another cell");
+        set_fields("test".to_owned(), Vec::new());
+        assert!(!field_cleared(at(0.0, 0.0)));
+    }
+
+    /// A canal of a datadisk crosses a plain landscape patch (a water-hole) instead of breaking off at its edge, but
+    /// not a patch with a clearing mask of its own (a city or its fields).
+    #[test]
+    fn a_disk_canal_crosses_a_plain_patch_but_not_a_cleared_one() {
+        let _serial = serial();
+        set_wildlife(String::new(), Vec::new());
+        let terrain = terrain_with(144, 4, catalog_with_fauna());
+        let anchor = [1.0, 0.0, 0.0];
+        let patch = |clear: Option<ClearMask>| TerrainPatch {
+            anchor,
+            anchor_height_m: 5.0,
+            extent_m: [400.0, 400.0],
+            offset_m: [0.0, 0.0],
+            feather_m: 60.0,
+            width: 32,
+            height: 32,
+            elevation: vec![0; 32 * 32],
+            water: None,
+            clear,
+        };
+        // A canal 20 m wide running north-south through the middle of the patch.
+        let degrees = 0.5_f64;
+        let at = |latitude: f64| {
+            let latitude = latitude.to_radians();
+            [latitude.cos(), latitude.sin(), 0.0]
+        };
+        set_rivers(
+            "test".to_owned(),
+            vec![(
+                "test:canal".to_owned(),
+                vec![at(-degrees), at(0.0), at(degrees)],
+                vec![20.0; 3],
+            )],
+        );
+        set_patches("42:waterhole".into(), vec![patch(None)]);
+        assert!(patch_lets_rivers_through(anchor));
+        assert!(
+            terrain.water_depth(anchor) > 0.0,
+            "the canal holds water in the plain patch"
+        );
+        assert!(terrain.height(anchor) < 5.0 - RIVER_LEVEL_M, "carved");
+        assert!(terrain.surface(anchor).is_none(), "no scenery in the water");
+        set_patches(
+            "42:city".into(),
+            vec![patch(Some(ClearMask {
+                width: 2,
+                height: 2,
+                pixels: vec![false; 4],
+            }))],
+        );
+        assert!(!patch_lets_rivers_through(anchor));
+        assert_eq!(
+            terrain.water_depth(anchor),
+            0.0,
+            "the city patch is its own ground"
+        );
+        set_patches("42:city".into(), Vec::new());
+        set_rivers("test".to_owned(), Vec::new());
     }
 
     #[test]

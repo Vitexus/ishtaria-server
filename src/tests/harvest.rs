@@ -792,3 +792,151 @@ async fn sitting_on_a_rock_restores_stamina_faster(pool: PgPool) {
             .unwrap();
     assert!(still.is_none());
 }
+
+#[sqlx::test]
+#[ignore = "requires DATABASE_URL pointing to PostgreSQL with CREATEDB permission"]
+async fn a_character_without_tools_can_start_again_with_stone(pool: PgPool) {
+    let _auth_test = AUTH_TESTS.acquire().await.unwrap();
+    let world_id = initialize_spawn_world(&pool).await;
+    let state = AppState {
+        pool: pool.clone(),
+        world_id,
+    };
+    let router = app(state.clone());
+    let token = create_session(&router, "castaway").await;
+    let player_id: i64 = sqlx::query_scalar("SELECT id FROM players")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    // Both starter tools broke: nothing in the pack and nothing in hand.
+    sqlx::query("DELETE FROM player_equipment WHERE player_id = $1")
+        .bind(player_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "DELETE FROM player_inventory WHERE player_id = $1 AND item_id IN ('axe', 'pickaxe')",
+    )
+    .bind(player_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let spawn = position_of(&pool, player_id).await;
+    let terrain = movement::terrain(&state).await.unwrap();
+
+    // A tree cannot be worked bare-handed.
+    let tree = find_object(&terrain, spawn, "tree");
+    teleport(&pool, player_id, tree.position).await;
+    assert_eq!(
+        harvest_request(&router, &token, &tree.id).await.status(),
+        StatusCode::CONFLICT
+    );
+
+    // A small rock can, one point per swing instead of two.
+    let rock = terrain
+        .objects(spawn, 16)
+        .into_iter()
+        .find(|object| {
+            object.collision_radius_m > 0.0
+                && crate::gathering::harvest_info(&object.model)
+                    .is_some_and(|info| info.kind == "rock" && info.bare)
+        })
+        .expect("a small rock near the spawn point");
+    let info = crate::gathering::harvest_info(&rock.model).unwrap();
+    teleport(&pool, player_id, rock.position).await;
+    let mut last = serde_json::Value::Null;
+    for _ in 0..info.hits * 2 {
+        cooldown_reset(&pool).await;
+        last = response_json(harvest_request(&router, &token, &rock.id).await).await;
+        assert_eq!(last["tool"], "hands");
+        assert!(last["wear"].is_null());
+        if last["state"] == "depleted" {
+            break;
+        }
+    }
+    assert_eq!(last["state"], "depleted", "hands finish a small rock");
+    assert_eq!(last["hits_required"], info.hits * 2);
+    let stone: i64 =
+        sqlx::query_scalar("SELECT quantity FROM player_inventory WHERE item_id = 'stone'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // Three stones make a stone pickaxe, which is worth one point on a rock and wears out.
+    sqlx::query("UPDATE player_inventory SET quantity = 3 WHERE item_id = 'stone'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let crafted = player_request(
+        &router,
+        "POST",
+        "/players/me/craft",
+        r#"{"recipe":"stone_pickaxe","count":"1"}"#,
+        &token,
+    )
+    .await;
+    assert_eq!(crafted.status(), StatusCode::OK, "{stone} stone mined");
+    let profile = response_json(equip_request(&router, &token, "stone_pickaxe").await).await;
+    assert_eq!(profile["equipment"]["hand"], "stone_pickaxe");
+    let other = terrain
+        .objects(spawn, 16)
+        .into_iter()
+        .find(|object| {
+            object.id != rock.id
+                && object.collision_radius_m > 0.0
+                && crate::gathering::harvest_info(&object.model).is_some_and(|i| i.kind == "rock")
+        })
+        .expect("another rock near the spawn point");
+    teleport(&pool, player_id, other.position).await;
+    let swing = response_json(harvest_request(&router, &token, &other.id).await).await;
+    assert_eq!(swing["tool"], "stone_pickaxe");
+    assert_eq!(swing["wear"]["max_durability"], 40);
+    assert_eq!(swing["wear"]["durability"], 39);
+}
+
+#[sqlx::test]
+#[ignore = "requires DATABASE_URL pointing to PostgreSQL with CREATEDB permission"]
+async fn a_move_sequence_cannot_pin_the_counter(pool: PgPool) {
+    let _auth_test = AUTH_TESTS.acquire().await.unwrap();
+    let world_id = initialize_spawn_world(&pool).await;
+    let router = app(AppState {
+        pool: pool.clone(),
+        world_id,
+    });
+    let token = create_session(&router, "pinned").await;
+    let step = |sequence: &str| {
+        serde_json::json!({
+            "direction": [0.0, 0.0, 0.0],
+            "sequence": sequence,
+            "run": false,
+            "jump": false
+        })
+        .to_string()
+    };
+    for far in ["9223372036854775807", "1000001", "5000000000"] {
+        assert_eq!(
+            player_request(&router, "POST", "/players/me/move", &step(far), &token)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "{far}"
+        );
+    }
+    // The counter did not move, so ordinary moves go on, and a long gap inside the window is fine.
+    for next in ["1", "2", "1000002"] {
+        assert_eq!(
+            player_request(&router, "POST", "/players/me/move", &step(next), &token)
+                .await
+                .status(),
+            StatusCode::OK,
+            "{next}"
+        );
+    }
+    let stored: String = sqlx::query_scalar(
+        "SELECT movement_sequence::text FROM players WHERE movement_sequence > 0",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, "1000002");
+}

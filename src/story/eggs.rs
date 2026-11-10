@@ -56,6 +56,7 @@ impl EggContext {
                 stages: stages.into_iter().collect(),
                 items: items.into_iter().collect(),
                 once_done: once.into_iter().collect(),
+                visited: Default::default(),
             },
             spells: spells.into_iter().collect(),
             solar_seconds: now + offset as f64,
@@ -86,7 +87,7 @@ pub fn unlocked_clips(
     clips
 }
 
-fn is_night(position: [f64; 3], solar_seconds: f64) -> bool {
+pub(super) fn is_night(position: [f64; 3], solar_seconds: f64) -> bool {
     let length =
         (position[0] * position[0] + position[1] * position[1] + position[2] * position[2]).sqrt();
     if length < 1.0 {

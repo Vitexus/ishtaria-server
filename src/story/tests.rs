@@ -1949,3 +1949,165 @@ fn a_dialogue_may_show_a_sky_ship_that_earns_its_achievement() {
     assert_eq!(ops, [super::engine::Op::SkyShip("disc".to_owned())]);
     assert!(with("{sky_ship: zeppelin}").is_err(), "an unknown ship");
 }
+
+fn visits_story(dialogue: &str) -> Result<Story, anyhow::Error> {
+    let a = scratch("visits");
+    base(&a, "play", "1.0.0", "");
+    write(&a, "dialogues/hermit.yaml", dialogue);
+    Story::load(&[a], false)
+}
+
+const TALE: &str = "id: hermit\nstart: hi\nnodes:\n  hi:\n    text_key: hi\n    choices:\n      - {text_key: bye, goto: tale}\n      - {text_key: bye, goto: where, if: {visited: tale}}\n      - {text_key: bye}\n  tale:\n    text_key: hi\n    choices:\n      - {text_key: bye, goto: where, if: {visited: tale}}\n      - {text_key: bye}\n  where:\n    text_key: hi\n    choices:\n      - {text_key: bye, goto: tale}\n";
+
+#[test]
+fn a_visited_node_greys_its_answer_and_unlocks_a_choice() {
+    let story = visits_story(TALE).unwrap();
+    let dialogue = &story.dialogues["play:hermit"];
+    let mut state = PlayerState::default();
+    let mut ops = Vec::new();
+    let shown = engine::enter(dialogue, "hi", &mut state, &mut ops)
+        .unwrap()
+        .unwrap();
+    // Before the tale is heard: the tale is offered, the hint is not, and nothing is greyed.
+    assert_eq!(
+        shown
+            .choices
+            .iter()
+            .map(|c| (c.index, c.seen))
+            .collect::<Vec<_>>(),
+        [(0, false), (2, false)]
+    );
+    assert!(ops.contains(&Op::Visit("play:hermit#hi".into())));
+    // Hearing the tale unlocks the hint; the choice back to the tale is seen now.
+    let Choose::Next(tale) = engine::choose(dialogue, "hi", 0, &mut state, &mut ops) else {
+        panic!("the tale is told");
+    };
+    assert_eq!(tale.node, "tale");
+    assert_eq!(
+        tale.choices
+            .iter()
+            .map(|c| (c.index, c.seen))
+            .collect::<Vec<_>>(),
+        [(0, false), (1, false)]
+    );
+    // Next conversation: the answer that told the tale is grey, the hint is offered.
+    let mut ops = Vec::new();
+    let shown = engine::enter(dialogue, "hi", &mut state, &mut ops)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        shown
+            .choices
+            .iter()
+            .map(|c| (c.index, c.seen))
+            .collect::<Vec<_>>(),
+        [(0, true), (1, false), (2, false)]
+    );
+    // Visits are remembered once, not again and again.
+    assert!(ops.is_empty(), "{ops:?}");
+}
+
+#[test]
+fn a_visited_condition_must_name_a_node_of_its_dialogue() {
+    let bad = TALE.replace(
+        "visited: tale}}\n      - {text_key: bye}\n  tale",
+        "visited: nowhere}}\n      - {text_key: bye}\n  tale",
+    );
+    assert!(visits_story(&bad).is_err());
+}
+
+/// Of the market of Uruk only the merchant shows the way to the king: he marks the palace on the map for whoever asks (and moves the
+/// hunter's errand on); the others know no more than that the king is in the palace.
+#[test]
+fn only_the_merchant_of_uruk_shows_the_way_to_the_king() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ishtaria-datadisk-gilgamesh");
+    if !path.join("buildings/uruk.yaml").is_file() {
+        return;
+    }
+    let story = Story::load(&[path], true).unwrap();
+    let palace = "gilgamesh:uruk_palace".to_owned();
+    let ask = |dialogue: &str, text_key: &str, state: &mut PlayerState| {
+        let dialogue = &story.dialogues[dialogue];
+        let mut ops = Vec::new();
+        let shown = engine::enter(dialogue, &dialogue.start, state, &mut ops)
+            .unwrap()
+            .unwrap();
+        let choice = shown
+            .choices
+            .iter()
+            .find(|choice| choice.text_key.ends_with(text_key))
+            .unwrap_or_else(|| panic!("{} offers {text_key}", dialogue.id))
+            .index;
+        let mut ops = Vec::new();
+        let Choose::Next(told) = engine::choose(dialogue, &shown.node, choice, state, &mut ops)
+        else {
+            panic!("{} answers", dialogue.id);
+        };
+        (told, ops)
+    };
+    // Anyone may ask the merchant; he tells the way and the palace stays on the map.
+    let mut state = PlayerState::default();
+    let (told, ops) = ask(
+        "gilgamesh:uruk_merchant",
+        "uruk_merchant.ask_king",
+        &mut state,
+    );
+    assert_eq!(told.text_key, "gilgamesh:uruk_merchant.king");
+    assert!(ops.contains(&Op::Reveal(vec![palace.clone()])), "{ops:?}");
+    assert!(!ops.iter().any(|op| matches!(op, Op::Stage(..))));
+    // The hunter on his errand is also sent on to the palace.
+    let mut hunter = PlayerState::default();
+    hunter.stages.insert(
+        "gilgamesh:the_hunter_and_the_wild_man".into(),
+        "seek_gilgamesh".into(),
+    );
+    let (_, ops) = ask(
+        "gilgamesh:uruk_merchant",
+        "uruk_merchant.ask_king",
+        &mut hunter,
+    );
+    assert!(ops.contains(&Op::Reveal(vec![palace.clone()])));
+    assert_eq!(
+        hunter.stages["gilgamesh:the_hunter_and_the_wild_man"],
+        "seek_king_palace"
+    );
+    // The rest of the market: most know only the palace, some nothing; none shows the way or marks the map.
+    for (dialogue, ask_key, answer) in [
+        (
+            "gilgamesh:crowd_passersby",
+            "crowd.ask_king",
+            "crowd.king_palace",
+        ),
+        (
+            "gilgamesh:crowd_child",
+            "crowd.ask_king",
+            "crowd.king_child",
+        ),
+        ("gilgamesh:potter", "potter.ask_king", "potter.king"),
+        ("gilgamesh:weaver", "weaver.ask_king", "weaver.king"),
+        (
+            "gilgamesh:uruk_farmer",
+            "uruk_farmer.ask_king",
+            "uruk_farmer.king",
+        ),
+        (
+            "gilgamesh:uruk_alewife",
+            "uruk_alewife.ask_king",
+            "uruk_alewife.king",
+        ),
+        (
+            "gilgamesh:tablet_writer",
+            "tablet_writer.ask_king",
+            "tablet_writer.king",
+        ),
+    ] {
+        let mut state = PlayerState::default();
+        let (told, ops) = ask(dialogue, ask_key, &mut state);
+        assert_eq!(told.text_key, format!("gilgamesh:{answer}"));
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(op, Op::Reveal(_) | Op::Stage(..))),
+            "{dialogue}: {ops:?}"
+        );
+    }
+}

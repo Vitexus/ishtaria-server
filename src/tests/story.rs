@@ -215,6 +215,16 @@ async fn dialogue_is_server_authoritative_replay_safe_and_range_checked(pool: Pg
     );
     assert_eq!(started["music"]["loop"], true);
     assert_eq!(started["about"], true, "the character has a card to tell");
+    // The node the conversation opened with is remembered for the character, once.
+    let visits: Vec<String> = sqlx::query_scalar(
+        "SELECT dialogue_id || '#' || node_id FROM player_dialogue_visits WHERE player_id = $1",
+    )
+    .bind(player_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(visits, ["play:hermit#hi"]);
+    assert_eq!(started["node"]["choices"][0]["seen"], false);
     let response =
         player_request(&router, "GET", "/story/npcs/play:hermit/about", "", &token).await;
     assert_eq!(response.status(), StatusCode::OK);

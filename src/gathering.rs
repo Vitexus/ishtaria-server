@@ -50,6 +50,9 @@ struct Resource {
     /// Tools that work on it and the work points of one swing with each. The pickaxe
     /// fells a tree too, but with half the effect of the axe.
     tools: std::collections::HashMap<String, i32>,
+    /// Work points of one swing with bare hands; zero when the object needs a tool.
+    #[serde(default)]
+    bare_points: i32,
     hits: i32,
     regrow_minutes: i64,
     models: Vec<String>,
@@ -101,6 +104,13 @@ struct Recipes {
     recipes: Vec<Recipe>,
 }
 
+/// The `tool` named in a harvest answer when nothing was in hand.
+const BARE_HANDS: &str = "hands";
+
+/// Tools a resource or recipe may name.
+#[cfg(test)]
+const TOOLS: [&str; 4] = ["axe", "pickaxe", "stone_axe", "stone_pickaxe"];
+
 fn resources() -> &'static Resources {
     static CONFIG: OnceLock<Resources> = OnceLock::new();
     CONFIG.get_or_init(|| {
@@ -124,11 +134,14 @@ fn recipes() -> &'static Recipes {
 /// What a client may know about a harvestable object.
 #[derive(Serialize)]
 pub(super) struct HarvestInfo {
-    kind: &'static str,
+    pub(super) kind: &'static str,
     /// The best tool, and every tool that works.
     tool: String,
     tools: Vec<String>,
-    hits: i32,
+    /// Bare hands can work on it too, slowly.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) bare: bool,
+    pub(super) hits: i32,
 }
 
 /// Harvest details for a model, or nothing when it is only scenery.
@@ -140,6 +153,7 @@ pub(super) fn harvest_info(model: &str) -> Option<HarvestInfo> {
             kind: &resource.kind,
             tool: tools[0].0.clone(),
             tools: tools.into_iter().map(|(tool, _)| tool.clone()).collect(),
+            bare: resource.bare_points > 0,
             hits: resource.hits,
         }
     })
@@ -462,14 +476,19 @@ async fn harvest(
     if stamina < config.stamina_cost {
         return Err(status(StatusCode::CONFLICT, "too exhausted"));
     }
-    // Only the tool in hand counts, and only while the character still owns it.
+    // Only the tool in hand counts, and only while the character still owns it. A resource that
+    // allows it can also be worked with bare hands, more slowly (the way out of a tool-less trap), but only with empty hands.
     let equipped: Option<String> = sqlx::query_scalar("SELECT hand FROM player_equipment WHERE player_id = $1 AND EXISTS (SELECT 1 FROM player_inventory WHERE player_id = $1 AND item_id = hand)")
         .bind(player_id).fetch_optional(&mut *transaction).await?;
-    let tool = equipped.ok_or_else(|| status(StatusCode::CONFLICT, "required tool missing"))?;
-    let points = *resource
-        .tools
-        .get(&tool)
-        .ok_or_else(|| status(StatusCode::CONFLICT, "required tool missing"))?;
+    let (tool, points) = match equipped.as_deref() {
+        Some(tool) => resource
+            .tools
+            .get(tool)
+            .map(|points| (tool.to_owned(), *points))
+            .ok_or_else(|| status(StatusCode::CONFLICT, "required tool missing"))?,
+        None if resource.bare_points > 0 => (BARE_HANDS.to_owned(), resource.bare_points),
+        None => return Err(status(StatusCode::CONFLICT, "required tool missing")),
+    };
     sqlx::query("INSERT INTO world_object_state (world_id, object_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
         .bind(state.world_id).bind(&input.object_id).execute(&mut *transaction).await?;
     let (hits, depleted, stale): (i32, bool, bool) = sqlx::query_as("SELECT hits, coalesce(depleted_until > now(), false), last_hit_at < now() - make_interval(mins => $3) FROM world_object_state WHERE world_id = $1 AND object_id = $2 FOR UPDATE")
@@ -489,7 +508,11 @@ async fn harvest(
     sqlx::query("UPDATE players SET stamina = stamina - $2, last_gathered_at = clock_timestamp() WHERE id = $1")
         .bind(player_id).bind(config.stamina_cost).execute(&mut *transaction).await?;
     // The tool wears out with every swing.
-    let wear = super::durability::wear(&mut transaction, player_id, &tool, 1).await?;
+    let wear = if tool == BARE_HANDS {
+        None
+    } else {
+        super::durability::wear(&mut transaction, player_id, &tool, 1).await?
+    };
     // Every swing is worth one point of experience.
     super::experience::grant(&mut transaction, player_id, 1).await?;
     super::achievements::unlock(&mut transaction, player_id, "first_harvest").await?;
@@ -978,7 +1001,7 @@ mod unit_tests {
                     && resource
                         .tools
                         .iter()
-                        .all(|(tool, points)| ["axe", "pickaxe"].contains(&tool.as_str())
+                        .all(|(tool, points)| TOOLS.contains(&tool.as_str())
                             && (1..=config.best_swing_points).contains(points))
                     && resource
                         .tools
@@ -1001,7 +1024,7 @@ mod unit_tests {
             assert!(recipe
                 .tool
                 .as_deref()
-                .is_none_or(|tool| ["axe", "pickaxe"].contains(&tool)));
+                .is_none_or(|tool| TOOLS.contains(&tool)));
             assert!(
                 recipe.station.as_deref().is_none_or(|station| {
                     crate::placing::stations()

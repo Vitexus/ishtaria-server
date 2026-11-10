@@ -32,12 +32,39 @@ const STEP_M: f64 = 18.0;
 
 /// The walks of wanderers by (character, slot, slot length, radius and speed), so that the routes asked for again and
 /// again are not worked out again. Home and ground are fixed for a character of a world.
-type SlotKey = (String, i64, i64, u64, u64, usize, [u64; 3]);
+type SlotKey = (
+    String,
+    i64,
+    i64,
+    u64,
+    u64,
+    usize,
+    [u64; 3],
+    // The door of a sleeper and whether it is night at the start of this slot and of the next: the schedule
+    // (and with it the shift of the Day and Night spells) is part of what a walk depends on.
+    (Option<[u64; 3]>, bool, bool),
+);
 static SLOT_WALKS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<SlotKey, Vec<[f64; 4]>>>,
 > = std::sync::LazyLock::new(Default::default);
 /// The cache is emptied when it holds this many slots.
 const MAX_CACHED_SLOTS: usize = 50_000;
+
+/// Where a sleeping character goes at night, and the shift of the world's solar clock (the Day and Night spells turn it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Schedule {
+    /// Unit direction of the door of the character's house.
+    pub door: [f64; 3],
+    /// Seconds added to the unix time to get the world's solar time.
+    pub solar_shift_s: f64,
+}
+
+impl Schedule {
+    /// Whether the sun is down at `home` at `unix_ms`.
+    fn night(&self, home: [f64; 3], unix_ms: i64) -> bool {
+        super::eggs::is_night(home, unix_ms as f64 / 1000.0 + self.solar_shift_s)
+    }
+}
 
 fn word(hash: &[u8], index: usize) -> f64 {
     f64::from(u32::from_le_bytes(
@@ -132,6 +159,7 @@ fn wander(
     home: [f64; 3],
     movement: &Movement,
     now_ms: i64,
+    schedule: Option<&Schedule>,
 ) -> Vec<[f64; 4]> {
     let pause_ms = (movement.pause_s * 1000.0) as i64;
     let slot_ms =
@@ -140,6 +168,12 @@ fn wander(
     let first = now_ms.div_euclid(slot_ms);
     let mut route = Vec::new();
     let mut slot = first;
+    // Where the character is bound for at the start of a slot: its door in the night, else a spot near its home.
+    let night = |slot: i64| schedule.is_some_and(|plan| plan.night(home, slot * slot_ms));
+    let target = |slot: i64| match schedule {
+        Some(plan) if night(slot) => plan.door,
+        _ => waypoint(ground, id, home, slot, movement.radius_m),
+    };
     loop {
         // The walk of a slot is the same whenever it is asked for, and costs a dozen look-ups of the ground: it is
         // worked out once (every client asks for the routes of the same characters again and again).
@@ -152,6 +186,11 @@ fn wander(
             // The ground and the home, so that another world (or a rebuilt ground) never reads these walks.
             ground.cache_id(),
             home.map(f64::to_bits),
+            (
+                schedule.map(|plan| plan.door.map(f64::to_bits)),
+                night(slot),
+                night(slot + 1),
+            ),
         );
         let cacheable = key.5 != 0;
         let cached = if cacheable {
@@ -163,8 +202,8 @@ fn wander(
             None
         };
         let walk = cached.unwrap_or_else(|| {
-            let from = waypoint(ground, id, home, slot, movement.radius_m);
-            let to = waypoint(ground, id, home, slot + 1, movement.radius_m);
+            let from = target(slot);
+            let to = target(slot + 1);
             let mut walk = Vec::new();
             leg_around(
                 &mut walk,
@@ -309,9 +348,10 @@ pub fn route(
     site: [f64; 3],
     movement: &Movement,
     now_ms: i64,
+    schedule: Option<&Schedule>,
 ) -> Vec<[f64; 4]> {
     match movement.kind {
-        MovementKind::Wander => wander(ground, id, home, movement, now_ms),
+        MovementKind::Wander => wander(ground, id, home, movement, now_ms, schedule),
         MovementKind::Herd => herd(ground, site, movement, now_ms),
         MovementKind::Patrol | MovementKind::Travel => {
             let points = patrol_points(ground, site, movement);
@@ -462,7 +502,7 @@ mod tests {
     fn characters_do_not_walk_through_walls() {
         let home = unit([1.0, 0.2, 0.1]);
         let now = 1_800_000_123_456;
-        let route = wander(&Boxed, "gilgamesh:potter", home, &wanderer(), now);
+        let route = wander(&Boxed, "gilgamesh:potter", home, &wanderer(), now, None);
         assert!(!route.is_empty());
         assert!(
             route
@@ -488,6 +528,7 @@ mod tests {
             waypoints: Vec::new(),
             phase_s: 0.0,
             follow: None,
+            sleeps: false,
         };
         let walked = patrol(
             &Boxed,
@@ -514,6 +555,7 @@ mod tests {
             waypoints: vec![[crate::herd::DRIVE_M, 0.0]],
             phase_s: 0.0,
             follow: None,
+            sleeps: false,
         };
         let at = |time: i64| {
             let walk = route(
@@ -523,6 +565,7 @@ mod tests {
                 fold,
                 &herd_movement,
                 time,
+                None,
             );
             assert!(walk.len() >= 13, "a route covers two minutes");
             assert!(walk.windows(2).all(|pair| pair[0][0] < pair[1][0]));
@@ -549,6 +592,7 @@ mod tests {
             waypoints: Vec::new(),
             phase_s: 0.0,
             follow: None,
+            sleeps: false,
         }
     }
 
@@ -560,7 +604,7 @@ mod tests {
     fn a_wanderer_stays_near_home_and_its_route_is_well_formed() {
         let home = unit([1.0, 0.2, 0.1]);
         let now = 1_800_000_123_456;
-        let route = wander(&Flat, "gilgamesh:potter", home, &wanderer(), now);
+        let route = wander(&Flat, "gilgamesh:potter", home, &wanderer(), now, None);
         assert!(
             route.len() >= 4 && route.len() <= MAX_POINTS,
             "{} points",
@@ -593,6 +637,7 @@ mod tests {
             home,
             &wanderer(),
             1_800_000_000_000,
+            None,
         );
         let mut walked = false;
         let mut stood = false;
@@ -616,8 +661,8 @@ mod tests {
     #[test]
     fn the_route_is_the_same_wherever_and_whenever_it_is_asked() {
         let home = unit([1.0, 0.2, 0.1]);
-        let a = wander(&Flat, "x", home, &wanderer(), 1_800_000_000_000);
-        let b = wander(&Flat, "x", home, &wanderer(), 1_800_000_010_000);
+        let a = wander(&Flat, "x", home, &wanderer(), 1_800_000_000_000, None);
+        let b = wander(&Flat, "x", home, &wanderer(), 1_800_000_010_000, None);
         // Ten seconds later the same slot gives the same waypoints; where both routes overlap they agree.
         let at = 1_800_000_050_000;
         let one = position_at(&a, home, at);
@@ -626,7 +671,7 @@ mod tests {
             one.iter().zip(two).all(|(p, q)| (p - q).abs() < 0.01),
             "{one:?} vs {two:?}"
         );
-        let other = wander(&Flat, "y", home, &wanderer(), 1_800_000_000_000);
+        let other = wander(&Flat, "y", home, &wanderer(), 1_800_000_000_000, None);
         assert_ne!(a, other, "another character walks another way");
     }
 
@@ -641,10 +686,11 @@ mod tests {
             waypoints: vec![[0.0, 0.0], [30.0, 0.0], [30.0, 30.0], [0.0, 30.0]],
             phase_s: 0.0,
             follow: None,
+            sleeps: false,
         };
         let now = 1_800_000_000_000;
-        let first = route(&Flat, "a", site, site, &beat, now);
-        let second = route(&Flat, "b", site, site, &beat, now);
+        let first = route(&Flat, "a", site, site, &beat, now, None);
+        let second = route(&Flat, "b", site, site, &beat, now, None);
         assert!(first.len() >= 4 && first.len() <= MAX_POINTS);
         assert!(first.windows(2).all(|pair| pair[0][0] <= pair[1][0]));
         assert_ne!(
@@ -658,7 +704,7 @@ mod tests {
         }
         // One loop is 120 m of walking at 1.5 m/s and four pauses: back where it was after a whole cycle.
         let cycle = (120.0 / 1.5 * 1000.0) as i64 + 4 * 5_000;
-        let again = route(&Flat, "a", site, site, &beat, now + cycle);
+        let again = route(&Flat, "a", site, site, &beat, now + cycle, None);
         let here = position_at(&first, site, now + 20_000);
         let there = position_at(&again, site, now + cycle + 20_000);
         assert!(
@@ -670,8 +716,144 @@ mod tests {
             ..beat
         };
         assert!(
-            route(&Flat, "a", site, site, &lone, now).is_empty(),
+            route(&Flat, "a", site, site, &lone, now, None).is_empty(),
             "one waypoint is no beat"
         );
+    }
+
+    /// The unix time (milliseconds) of a noon or a midnight at `home` on the first day after the epoch used here.
+    fn moment(home: [f64; 3], night: bool) -> i64 {
+        let base = 946_728_000_i64;
+        (0..48)
+            .map(|half_hour| base + half_hour * 1_800)
+            .find(|seconds| crate::story::eggs::is_night(home, *seconds as f64) == night)
+            .map(|seconds| seconds * 1_000)
+            .expect("a day has a night and a day")
+    }
+
+    fn sleeper() -> Movement {
+        Movement {
+            sleeps: true,
+            ..wanderer()
+        }
+    }
+
+    fn at_door(route: &[[f64; 4]], door: [f64; 3]) -> bool {
+        route
+            .iter()
+            .all(|point| metres_from(door, [point[1], point[2], point[3]]) < 0.5)
+    }
+
+    #[test]
+    fn a_sleeper_goes_to_its_door_at_night_and_walks_about_by_day() {
+        let home = unit([1.0, 0.0, 0.0]);
+        let door = crate::story::placement::offset(home, 40.0, 0.5);
+        let plan = |shift: f64| Schedule {
+            door,
+            solar_shift_s: shift,
+        };
+        // Deep in the night (a full route later it is still dark) it stands at the door.
+        let midnight = moment(home, true) + 3_600_000;
+        let night = route(
+            &Flat,
+            "uruk:crowd_01",
+            home,
+            home,
+            &sleeper(),
+            midnight,
+            Some(&plan(0.0)),
+        );
+        assert!(!night.is_empty() && at_door(&night, door), "{night:?}");
+        // By day it is about its home and not at the door.
+        let noon = moment(home, false) + 3_600_000;
+        let day = route(
+            &Flat,
+            "uruk:crowd_01",
+            home,
+            home,
+            &sleeper(),
+            noon,
+            Some(&plan(0.0)),
+        );
+        assert!(!at_door(&day, door));
+        assert!(day
+            .iter()
+            .all(|point| metres_from(home, [point[1], point[2], point[3]]) <= 31.0));
+        // The Day and Night spells turn the world's clock: twelve hours on, the same instant is the other half of the day.
+        let turned = route(
+            &Flat,
+            "uruk:crowd_01",
+            home,
+            home,
+            &sleeper(),
+            midnight,
+            Some(&plan(43_200.0)),
+        );
+        assert!(!at_door(&turned, door), "the shifted clock says it is day");
+        // A character that does not sleep ignores the night, and the walk is the same every time it is asked for.
+        let awake = route(
+            &Flat,
+            "uruk:crowd_01",
+            home,
+            home,
+            &sleeper(),
+            midnight,
+            None,
+        );
+        assert!(!at_door(&awake, door));
+        let again = route(
+            &Flat,
+            "uruk:crowd_01",
+            home,
+            home,
+            &sleeper(),
+            midnight,
+            Some(&plan(0.0)),
+        );
+        assert_eq!(night, again);
+    }
+
+    #[test]
+    fn at_dusk_a_sleeper_walks_to_its_door_and_at_dawn_comes_out() {
+        let home = unit([1.0, 0.0, 0.0]);
+        let door = crate::story::placement::offset(home, 40.0, 0.5);
+        let plan = Schedule {
+            door,
+            solar_shift_s: 0.0,
+        };
+        let last_at = |seconds: i64| {
+            let walk = route(
+                &Flat,
+                "uruk:crowd_01",
+                home,
+                home,
+                &sleeper(),
+                seconds * 1_000,
+                Some(&plan),
+            );
+            let end = walk.last().unwrap();
+            (walk.clone(), metres_from(door, [end[1], end[2], end[3]]))
+        };
+        // Walk the clock over a day in minutes: wherever it turns from day to night, the sleeper ends the walk at its door
+        // within a slot or two, and wherever it turns back it leaves the door.
+        let base = 946_728_000_i64;
+        let mut was_night = crate::story::eggs::is_night(home, base as f64);
+        let (mut dusks, mut dawns) = (0, 0);
+        for minute in 1..(24 * 60) {
+            let seconds = base + minute * 60;
+            let night = crate::story::eggs::is_night(home, seconds as f64);
+            if night && !was_night {
+                dusks += 1;
+                let (_, end) = last_at(seconds + 180);
+                assert!(end < 0.5, "at dusk the sleeper is at its door ({end} m)");
+            }
+            if !night && was_night {
+                dawns += 1;
+                let (walk, _) = last_at(seconds + 180);
+                assert!(!at_door(&walk, door), "at dawn it is out again");
+            }
+            was_night = night;
+        }
+        assert!(dusks >= 1 && dawns >= 1, "a day has a dusk and a dawn");
     }
 }

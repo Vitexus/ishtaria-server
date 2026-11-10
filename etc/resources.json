@@ -10,7 +10,8 @@
       "kind": "tree",
       "tools": {
         "axe": 2,
-        "pickaxe": 1
+        "pickaxe": 1,
+        "stone_axe": 1
       },
       "hits": 5,
       "regrow_minutes": 90,
@@ -50,7 +51,8 @@
       "kind": "tree",
       "tools": {
         "axe": 2,
-        "pickaxe": 1
+        "pickaxe": 1,
+        "stone_axe": 1
       },
       "hits": 4,
       "regrow_minutes": 90,
@@ -85,7 +87,8 @@
       "kind": "tree",
       "tools": {
         "axe": 2,
-        "pickaxe": 1
+        "pickaxe": 1,
+        "stone_axe": 1
       },
       "hits": 6,
       "regrow_minutes": 120,
@@ -127,7 +130,8 @@
       "kind": "tree",
       "tools": {
         "axe": 2,
-        "pickaxe": 1
+        "pickaxe": 1,
+        "stone_axe": 1
       },
       "hits": 5,
       "regrow_minutes": 90,
@@ -159,7 +163,8 @@
       "kind": "tree",
       "tools": {
         "axe": 2,
-        "pickaxe": 1
+        "pickaxe": 1,
+        "stone_axe": 1
       },
       "hits": 5,
       "regrow_minutes": 90,
@@ -193,7 +198,8 @@
       "id": "large_rock",
       "kind": "rock",
       "tools": {
-        "pickaxe": 2
+        "pickaxe": 2,
+        "stone_pickaxe": 1
       },
       "hits": 8,
       "regrow_minutes": 60,
@@ -240,7 +246,8 @@
       "id": "small_rock",
       "kind": "rock",
       "tools": {
-        "pickaxe": 2
+        "pickaxe": 2,
+        "stone_pickaxe": 1
       },
       "hits": 4,
       "regrow_minutes": 45,
@@ -276,18 +283,23 @@
           "min": 1,
           "max": 1
         }
-      ]
+      ],
+      "bare_points": 1
     },
     {
       "id": "fallen_log",
       "kind": "logs",
       "tools": {
         "axe": 2,
-        "pickaxe": 1
+        "pickaxe": 1,
+        "stone_axe": 1
       },
       "hits": 2,
       "regrow_minutes": 120,
-      "models": ["nature.log", "nature.log_large"],
+      "models": [
+        "nature.log",
+        "nature.log_large"
+      ],
       "drops": [
         {
           "item": "oak_log",
@@ -301,11 +313,15 @@
       "kind": "logs",
       "tools": {
         "axe": 2,
-        "pickaxe": 1
+        "pickaxe": 1,
+        "stone_axe": 1
       },
       "hits": 3,
       "regrow_minutes": 120,
-      "models": ["nature.log_stack", "nature.log_stackLarge"],
+      "models": [
+        "nature.log_stack",
+        "nature.log_stackLarge"
+      ],
       "drops": [
         {
           "item": "oak_log",

@@ -19,6 +19,8 @@ pub struct PlayerState {
     pub items: HashMap<String, i64>,
     /// Qualified `once` keys already used.
     pub once_done: HashSet<String>,
+    /// Dialogue nodes already reached, as `<qualified dialogue id>#<node id>` (see `visit_key`).
+    pub visited: HashSet<String>,
 }
 
 impl PlayerState {
@@ -49,6 +51,9 @@ pub fn holds(condition: &Condition, state: &PlayerState) -> bool {
     if let Some(gold) = condition.gold_at_least {
         return state.owned(GOLD) >= gold;
     }
+    if let Some(key) = &condition.visited {
+        return state.visited.contains(key);
+    }
     false
 }
 
@@ -69,6 +74,8 @@ pub enum Op {
     Stage(String, String),
     /// Records that a `once` key was used (unique per player).
     Once(String),
+    /// Records that the player reached a dialogue node (`visit_key`).
+    Visit(String),
     /// Visual flourish for the dialogue reply; not persisted.
     Flourish(Vec<FlourishStep>),
     /// Change the player's pack look and optional datadisk model / hidden NPC role.
@@ -175,6 +182,8 @@ pub struct VisibleChoice {
     /// Position in the node's choice list; this is what the client sends back.
     pub index: usize,
     pub text_key: String,
+    /// The answer leads to a node the player has already seen: the client greys it out (it can still be chosen).
+    pub seen: bool,
 }
 
 /// A node ready to show to the player.
@@ -186,6 +195,11 @@ pub struct Shown {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice: Option<String>,
     pub choices: Vec<VisibleChoice>,
+}
+
+/// The key under which a player's visit of a node is remembered.
+pub fn visit_key(dialogue: &str, node: &str) -> String {
+    format!("{dialogue}#{node}")
 }
 
 fn node<'a>(dialogue: &'a Dialogue, id: &str) -> Option<&'a Node> {
@@ -205,6 +219,10 @@ pub fn enter(
         let Some(found) = node(dialogue, &current) else {
             return Ok(None);
         };
+        let key = visit_key(&dialogue.id, &current);
+        if state.visited.insert(key.clone()) {
+            ops.push(Op::Visit(key));
+        }
         apply(&found.effects, state, ops)?;
         if let Some(branch) = &found.branch {
             let Some(next) = branch
@@ -225,6 +243,10 @@ pub fn enter(
             .map(|(index, choice)| VisibleChoice {
                 index,
                 text_key: choice.text_key.clone(),
+                seen: choice
+                    .goto
+                    .as_ref()
+                    .is_some_and(|goto| state.visited.contains(&visit_key(&dialogue.id, goto))),
             })
             .collect();
         return Ok(Some(Shown {

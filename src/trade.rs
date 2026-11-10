@@ -437,7 +437,9 @@ async fn accept(
         }
         Err(error) => {
             // Nothing changed hands; both must look at the table again before accepting.
-            drop(transaction);
+            // Rolled back before the next statement: a dropped transaction releases its row lock only when its connection is
+            // next used, and the statement below may be handed another connection that then waits for it.
+            let _ = transaction.rollback().await;
             sqlx::query("UPDATE trades SET initiator_accepted = false, partner_accepted = false WHERE id = $1")
                 .bind(trade_id).execute(&state.pool).await?;
             Err(error)

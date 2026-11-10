@@ -150,6 +150,38 @@
       "xp": 5
     },
     {
+      "id": "stone_axe",
+      "inputs": [
+        {
+          "item": "stone",
+          "quantity": 3
+        }
+      ],
+      "outputs": [
+        {
+          "item": "stone_axe",
+          "quantity": 1
+        }
+      ],
+      "xp": 3
+    },
+    {
+      "id": "stone_pickaxe",
+      "inputs": [
+        {
+          "item": "stone",
+          "quantity": 3
+        }
+      ],
+      "outputs": [
+        {
+          "item": "stone_pickaxe",
+          "quantity": 1
+        }
+      ],
+      "xp": 3
+    },
+    {
       "id": "smelt_iron_pine",
       "station": "campfire",
       "inputs": [
@@ -555,7 +587,6 @@
       ],
       "xp": 4
     },
-
     {
       "id": "make_scroll_refresh",
       "station": "workbench",

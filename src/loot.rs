@@ -785,12 +785,15 @@ mod tests {
                 waypoints: vec![[0.0, 0.0], [100.0, 0.0], [200.0, 0.0]],
                 phase_s: 0.0,
                 follow: None,
+                sleeps: false,
             }),
             site: [1.0, 0.0, 0.0],
             wander: None,
             unlocked_eggs: Vec::new(),
             health: None,
             follow: false,
+            door: None,
+            indoors: false,
         };
         let merchant = world::NpcDescriptor {
             position: [crate::movement::RADIUS + 50.0, 20.0, 0.0],

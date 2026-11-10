@@ -167,6 +167,22 @@ fn qualify_condition(condition: &mut Condition, disk: &str) {
     }
 }
 
+/// Turns the `visited` node ids of a dialogue's conditions into the keys the engine remembers visits under.
+fn qualify_visited(condition: &mut Condition, dialogue: &str) {
+    for child in condition
+        .all
+        .iter_mut()
+        .chain(condition.any.iter_mut())
+        .flatten()
+        .chain(condition.not.as_deref_mut())
+    {
+        qualify_visited(child, dialogue);
+    }
+    if let Some(node) = &mut condition.visited {
+        *node = engine::visit_key(dialogue, node);
+    }
+}
+
 fn qualify_effects(effects: &mut [Effect], disk: &str) {
     for effect in effects {
         if let Some(flag) = &mut effect.set_flag {
@@ -377,12 +393,14 @@ impl Story {
                     choice.text_key = qualify(&id, &choice.text_key);
                     if let Some(condition) = &mut choice.condition {
                         qualify_condition(condition, &id);
+                        qualify_visited(condition, &qualified);
                     }
                     qualify_effects(&mut choice.effects, &id);
                 }
                 for entry in node.branch.iter_mut().flatten() {
                     if let Some(condition) = &mut entry.condition {
                         qualify_condition(condition, &id);
+                        qualify_visited(condition, &qualified);
                     }
                 }
             }
@@ -719,6 +737,23 @@ impl Story {
                     collect_condition_stages(entry.condition.as_ref(), &mut stages);
                 }
                 collect_effect_stages(&node.effects, &mut stages);
+                let mut visits = Vec::new();
+                for choice in node.choices.iter().flatten() {
+                    collect_condition_visits(choice.condition.as_ref(), &mut visits);
+                }
+                for entry in node.branch.iter().flatten() {
+                    collect_condition_visits(entry.condition.as_ref(), &mut visits);
+                }
+                for key in visits {
+                    let known = key
+                        .strip_prefix(&format!("{}#", dialogue.id))
+                        .is_some_and(|local| dialogue.nodes.contains_key(local));
+                    ensure!(
+                        known,
+                        "{}: `visited` names an unknown node ({key})",
+                        dialogue.id
+                    );
+                }
                 for (quest, stage) in stages {
                     let found = self
                         .quests
@@ -758,6 +793,21 @@ impl Story {
             .collect::<Result<Vec<_>>>()?;
         Self::compose(disks)
     }
+}
+
+/// The `visited` keys a condition tree names.
+fn collect_condition_visits(condition: Option<&Condition>, out: &mut Vec<String>) {
+    let Some(condition) = condition else { return };
+    for child in condition
+        .all
+        .iter()
+        .chain(condition.any.iter())
+        .flatten()
+        .chain(condition.not.as_deref())
+    {
+        collect_condition_visits(Some(child), out);
+    }
+    out.extend(condition.visited.iter().cloned());
 }
 
 fn collect_condition_stages(condition: Option<&Condition>, out: &mut Vec<(String, String)>) {

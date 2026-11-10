@@ -645,6 +645,10 @@ pub struct Movement {
     /// its waypoints: the server takes them from the road once it is laid.
     #[serde(default)]
     pub follow: Option<String>,
+    /// A wanderer that sleeps at home: while the sun is down at its place it walks to the door of a house of the
+    /// settlement (chosen from its id) and is not listed once it stands there; at dawn it comes out again.
+    #[serde(default)]
+    pub sleeps: bool,
 }
 
 fn default_radius() -> f64 {
@@ -690,6 +694,8 @@ pub struct Condition {
     pub quest_stage: Option<QuestStageRef>,
     pub has_item: Option<ItemQty>,
     pub gold_at_least: Option<i64>,
+    /// A node of this dialogue the player has reached before (local id; qualified to `<dialogue>#<node>` on load).
+    pub visited: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -2670,6 +2676,7 @@ fn check_condition(
         condition.quest_stage.is_some(),
         condition.has_item.is_some(),
         condition.gold_at_least.is_some(),
+        condition.visited.is_some(),
     ]
     .iter()
     .filter(|set| **set)
@@ -2695,6 +2702,12 @@ fn check_condition(
     }
     if let Some(gold) = condition.gold_at_least {
         ensure!((0..=1_000_000_000).contains(&gold), "invalid gold amount");
+    }
+    if let Some(node) = &condition.visited {
+        ensure!(
+            !node.is_empty() && node.len() <= 64,
+            "invalid `visited` node id"
+        );
     }
     Ok(())
 }

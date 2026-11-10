@@ -163,6 +163,12 @@ async fn load_state(tx: &mut Tx<'_>, player_id: i64) -> Result<PlayerState, Erro
             .bind(player_id)
             .fetch_all(&mut **tx)
             .await?;
+    let visited: Vec<String> = sqlx::query_scalar(
+        "SELECT dialogue_id || '#' || node_id FROM player_dialogue_visits WHERE player_id = $1",
+    )
+    .bind(player_id)
+    .fetch_all(&mut **tx)
+    .await?;
     // The festival flags of the moment are no story flags: they are never stored, only offered to the conditions.
     let festivals = crate::festival::flags_now().into_iter().map(str::to_owned);
     Ok(PlayerState {
@@ -170,6 +176,7 @@ async fn load_state(tx: &mut Tx<'_>, player_id: i64) -> Result<PlayerState, Erro
         stages: stages.into_iter().collect(),
         items: items.into_iter().collect(),
         once_done: once.into_iter().collect(),
+        visited: visited.into_iter().collect(),
     })
 }
 
@@ -253,6 +260,16 @@ async fn apply_ops(
                     .execute(&mut **tx)
                     .await
                     .map_err(|_| status(StatusCode::CONFLICT, "reward already granted"))?;
+            }
+            Op::Visit(key) => {
+                if let Some((dialogue, node)) = key.rsplit_once('#') {
+                    sqlx::query("INSERT INTO player_dialogue_visits (player_id, dialogue_id, node_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
+                        .bind(player_id)
+                        .bind(dialogue)
+                        .bind(node)
+                        .execute(&mut **tx)
+                        .await?;
+                }
             }
             Op::TeleportPlace(place) => {
                 super::checkpoint::teleport_to_place(tx, story, player_id, place).await?;
@@ -402,6 +419,7 @@ fn with_apology(mut shown: Shown, hostile: bool) -> Shown {
         shown.choices.push(VisibleChoice {
             index: APOLOGY_CHOICE,
             text_key: APOLOGY_TEXT_KEY.to_owned(),
+            seen: false,
         });
     }
     shown

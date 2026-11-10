@@ -476,6 +476,8 @@ pub struct Built {
     pub farms: Vec<crate::movement::FarmSite>,
     /// Decks of the bridges the trails cross rivers on, walkable like ground.
     pub bridges: Vec<crate::movement::BridgeDeck>,
+    /// Plots of passable buildings (fields, orchards): no wild tree, rock or plant grows in them.
+    pub fields: Vec<crate::movement::FieldPlot>,
 }
 
 fn to_props(
@@ -729,6 +731,17 @@ fn build_buildings(
             readable: false,
         });
         if item.passable {
+            let (axis_x, axis_z) = scenery::client_axes(site.direction);
+            let along = |a: f64, b: f64| -> [f64; 3] {
+                std::array::from_fn(|k| axis_x[k] * a + axis_z[k] * b)
+            };
+            built.fields.push(crate::movement::FieldPlot {
+                centre: position,
+                width_axis: along(cos, -sin),
+                depth_axis: along(sin, cos),
+                half_width_m: width / 2.0,
+                half_depth_m: depth / 2.0,
+            });
             continue;
         }
         // Round colliders along the longer side of the plot.
@@ -846,6 +859,7 @@ fn flock_pasture(
         ]],
         phase_s: herd_phase_ms(seed, site_id) as f64 / 1000.0,
         follow: None,
+        sleeps: false,
     };
     (Some(pasture), Some((fold, movement)))
 }
@@ -1655,6 +1669,7 @@ pub fn finish(
                     waypoints,
                     phase_s: 0.0,
                     follow: None,
+                    sleeps: false,
                 }),
                 visible_if: None,
                 lift_m: None,
@@ -1798,7 +1813,7 @@ pub fn finish(
                     bio_key: Some(format!("villager.{role}.bio")),
                     about: None,
                     portrait: None,
-                    tags: Vec::new(),
+                    tags: vec!["doorstep".to_owned()],
                     size: None,
                     movement: Some(super::disk::Movement {
                         kind: super::disk::MovementKind::Wander,
@@ -1808,6 +1823,8 @@ pub fn finish(
                         waypoints: Vec::new(),
                         phase_s: 0.0,
                         follow: None,
+                        // The family sleeps in its house: at night it is at its own doorstep and out of the list.
+                        sleeps: true,
                     }),
                     visible_if: None,
                     lift_m: None,
