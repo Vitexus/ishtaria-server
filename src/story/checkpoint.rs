@@ -318,6 +318,7 @@ mod tests {
                 start_stage: "start".to_owned(),
                 start_place: Some("d:town".to_owned()),
                 known_places: Vec::new(),
+                read_all: Vec::new(),
                 excerpt: None,
                 stages,
             },

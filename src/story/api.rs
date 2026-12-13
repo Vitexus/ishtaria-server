@@ -27,7 +27,10 @@ const APOLOGY_TEXT_KEY: &str = "Apologize (50 gold)";
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
@@ -169,6 +172,11 @@ async fn load_state(tx: &mut Tx<'_>, player_id: i64) -> Result<PlayerState, Erro
     .bind(player_id)
     .fetch_all(&mut **tx)
     .await?;
+    let read_places: Vec<String> =
+        sqlx::query_scalar("SELECT place_id FROM player_place_reads WHERE player_id = $1")
+            .bind(player_id)
+            .fetch_all(&mut **tx)
+            .await?;
     // The festival flags of the moment are no story flags: they are never stored, only offered to the conditions.
     let festivals = crate::festival::flags_now().into_iter().map(str::to_owned);
     Ok(PlayerState {
@@ -177,6 +185,7 @@ async fn load_state(tx: &mut Tx<'_>, player_id: i64) -> Result<PlayerState, Erro
         items: items.into_iter().collect(),
         once_done: once.into_iter().collect(),
         visited: visited.into_iter().collect(),
+        read_places: read_places.into_iter().collect(),
     })
 }
 
@@ -680,6 +689,14 @@ struct QuestEntry {
     final_stage: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     excerpt: Option<QuestExcerptView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read_progress: Option<ReadProgress>,
+}
+
+#[derive(Serialize)]
+struct ReadProgress {
+    read: usize,
+    total: usize,
 }
 
 fn ui_lang(lang: Option<&str>) -> Option<&str> {
@@ -874,6 +891,24 @@ async fn quests(
     .bind(player_id)
     .fetch_all(&state.pool)
     .await?;
+    let tracked_places: Vec<String> = rows
+        .iter()
+        .filter_map(|(quest, _)| story.story.quests.get(quest))
+        .flat_map(|quest| quest.read_all.iter().cloned())
+        .collect();
+    let reads: HashSet<String> = if tracked_places.is_empty() {
+        HashSet::new()
+    } else {
+        sqlx::query_scalar(
+            "SELECT place_id FROM player_place_reads WHERE player_id = $1 AND place_id = ANY($2)",
+        )
+        .bind(player_id)
+        .bind(&tracked_places)
+        .fetch_all(&state.pool)
+        .await?
+        .into_iter()
+        .collect()
+    };
     Ok(Json(
         rows.into_iter()
             .filter_map(|(quest, stage)| {
@@ -895,11 +930,27 @@ async fn quests(
                 } else {
                     None
                 };
+                let read_progress = if definition.read_all.is_empty() {
+                    None
+                } else {
+                    Some(ReadProgress {
+                        read: definition
+                            .read_all
+                            .iter()
+                            .filter(|place| reads.contains(*place))
+                            .count(),
+                        total: definition.read_all.len(),
+                    })
+                };
+                let all_read = read_progress
+                    .as_ref()
+                    .is_some_and(|progress| progress.read == progress.total);
                 Some(QuestEntry {
                     title_key: definition.title_key.clone(),
                     text_key: found.text_key.clone(),
-                    final_stage: found.final_stage,
+                    final_stage: found.final_stage || all_read,
                     excerpt,
+                    read_progress,
                     quest,
                     stage,
                 })

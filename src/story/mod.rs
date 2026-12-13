@@ -165,6 +165,9 @@ fn qualify_condition(condition: &mut Condition, disk: &str) {
     if let Some(stage) = &mut condition.quest_stage {
         stage.quest = qualify(disk, &stage.quest);
     }
+    if let Some(place) = &mut condition.read_place {
+        *place = qualify(disk, place);
+    }
 }
 
 /// Turns the `visited` node ids of a dialogue's conditions into the keys the engine remembers visits under.
@@ -446,6 +449,10 @@ impl Story {
                 foreign_ok(place)?;
                 *place = qualify(&id, place);
             }
+            for place in &mut quest.read_all {
+                foreign_ok(place)?;
+                *place = qualify(&id, place);
+            }
             if let Some(excerpt) = &mut quest.excerpt {
                 excerpt.paraphrase_key = qualify(&id, &excerpt.paraphrase_key);
                 if let Some(akkadian) = &mut excerpt.akkadian_key {
@@ -593,6 +600,17 @@ impl Story {
                 npc.id,
                 npc.dialogue
             );
+            if let Some(condition) = &npc.visible_if {
+                let mut reads = Vec::new();
+                collect_condition_places(Some(condition), &mut reads);
+                for place in reads {
+                    ensure!(
+                        places.contains(&place.as_str()),
+                        "{}: unknown read_place {place}",
+                        npc.id
+                    );
+                }
+            }
         }
         for npc in self.npcs.values() {
             if let Some(about) = &npc.about {
@@ -623,6 +641,21 @@ impl Story {
             }
         }
         for (dialogue_id, dialogue) in &self.dialogues {
+            for node in dialogue.nodes.values() {
+                let mut reads = Vec::new();
+                for choice in node.choices.iter().flatten() {
+                    collect_condition_places(choice.condition.as_ref(), &mut reads);
+                }
+                for entry in node.branch.iter().flatten() {
+                    collect_condition_places(entry.condition.as_ref(), &mut reads);
+                }
+                for place in reads {
+                    ensure!(
+                        places.contains(&place.as_str()),
+                        "{dialogue_id}: unknown read_place {place}"
+                    );
+                }
+            }
             let mut stack: Vec<&disk::Effect> = dialogue
                 .nodes
                 .values()
@@ -701,6 +734,7 @@ impl Story {
                 .start_place
                 .iter()
                 .chain(quest.known_places.iter())
+                .chain(quest.read_all.iter())
                 .chain(guides)
             {
                 ensure!(
@@ -708,6 +742,15 @@ impl Story {
                     "{}: unknown place {place}",
                     quest.id
                 );
+            }
+            for place in &quest.read_all {
+                let readable = self
+                    .anchors
+                    .iter()
+                    .find(|anchor| anchor.id == *place)
+                    .and_then(|anchor| anchor.place.structure.as_ref())
+                    .is_some_and(|structure| structure.about.is_some());
+                ensure!(readable, "{}: {place} has nothing to read", quest.id);
             }
         }
         for anchor in &self.anchors {
@@ -808,6 +851,20 @@ fn collect_condition_visits(condition: Option<&Condition>, out: &mut Vec<String>
         collect_condition_visits(Some(child), out);
     }
     out.extend(condition.visited.iter().cloned());
+}
+
+fn collect_condition_places(condition: Option<&Condition>, out: &mut Vec<String>) {
+    let Some(condition) = condition else { return };
+    for child in condition
+        .all
+        .iter()
+        .chain(condition.any.iter())
+        .flatten()
+        .chain(condition.not.as_deref())
+    {
+        collect_condition_places(Some(child), out);
+    }
+    out.extend(condition.read_place.iter().cloned());
 }
 
 fn collect_condition_stages(condition: Option<&Condition>, out: &mut Vec<(String, String)>) {

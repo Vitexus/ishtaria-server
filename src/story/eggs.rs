@@ -57,6 +57,7 @@ impl EggContext {
                 items: items.into_iter().collect(),
                 once_done: once.into_iter().collect(),
                 visited: Default::default(),
+                read_places: Default::default(),
             },
             spells: spells.into_iter().collect(),
             solar_seconds: now + offset as f64,

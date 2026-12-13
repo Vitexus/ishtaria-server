@@ -21,6 +21,8 @@ pub struct PlayerState {
     pub once_done: HashSet<String>,
     /// Dialogue nodes already reached, as `<qualified dialogue id>#<node id>` (see `visit_key`).
     pub visited: HashSet<String>,
+    /// Qualified places whose inscriptions the player has read.
+    pub read_places: HashSet<String>,
 }
 
 impl PlayerState {
@@ -53,6 +55,9 @@ pub fn holds(condition: &Condition, state: &PlayerState) -> bool {
     }
     if let Some(key) = &condition.visited {
         return state.visited.contains(key);
+    }
+    if let Some(place) = &condition.read_place {
+        return state.read_places.contains(place);
     }
     false
 }

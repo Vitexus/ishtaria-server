@@ -256,10 +256,14 @@ enum RiverFile {
     Many(Vec<River>),
 }
 
-/// Most points one river may have, how many rivers and points a disk may tell, and the widest river.
+/// Most points one river may have, how many rivers and points a disk may tell, and the narrowest and widest river.
 pub const MAX_RIVER_POINTS: usize = 4000;
 pub const MAX_RIVERS: usize = 6000;
 pub const MAX_RIVER_POINTS_TOTAL: usize = 200_000;
+/// The narrowest water a disk may tell (the client checks the same): a metre, the width of the
+/// smallest irrigation ditch of the Early Dynastic canal networks, so that the survey canals can be
+/// drawn at their real width instead of being widened to ten metres.
+pub const MIN_RIVER_WIDTH_M: f64 = 1.0;
 pub const MAX_RIVER_WIDTH_M: f64 = 400.0;
 
 impl River {
@@ -696,6 +700,8 @@ pub struct Condition {
     pub gold_at_least: Option<i64>,
     /// A node of this dialogue the player has reached before (local id; qualified to `<dialogue>#<node>` on load).
     pub visited: Option<String>,
+    /// An inscription the player has read (qualified to `<disk>:<place>` on load).
+    pub read_place: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -985,6 +991,9 @@ pub struct QuestFile {
     /// sends the player through, say, before any stage points at it.
     #[serde(default)]
     pub known_places: Vec<String>,
+    /// Readable places counted as collection progress in the quest log.
+    #[serde(default)]
+    pub read_all: Vec<String>,
     pub excerpt: Option<QuestExcerpt>,
     pub stages: BTreeMap<String, StageFile>,
 }
@@ -996,6 +1005,7 @@ pub struct Quest {
     pub start_stage: String,
     pub start_place: Option<String>,
     pub known_places: Vec<String>,
+    pub read_all: Vec<String>,
     pub excerpt: Option<QuestExcerpt>,
     pub stages: BTreeMap<String, Stage>,
 }
@@ -1288,6 +1298,7 @@ impl Disk {
                 start_stage: file.start_stage,
                 start_place: file.start_place,
                 known_places: file.known_places,
+                read_all: file.read_all,
                 excerpt: file.excerpt,
                 stages: file
                     .stages
@@ -2073,7 +2084,7 @@ impl Disk {
                     && river.points.iter().all(|[latitude, longitude, width]| {
                         latitude.abs() <= 90.0
                             && longitude.abs() <= 180.0
-                            && (10.0..=MAX_RIVER_WIDTH_M).contains(width)
+                            && (MIN_RIVER_WIDTH_M..=MAX_RIVER_WIDTH_M).contains(width)
                     }),
                 "{id}: river {} has bad points or width",
                 river.id
@@ -2487,6 +2498,19 @@ impl Disk {
                     quest.id
                 );
             }
+            ensure!(
+                quest.read_all.len() <= 64
+                    && quest.read_all.iter().collect::<HashSet<_>>().len() == quest.read_all.len(),
+                "{id}: quest {} has invalid read_all places",
+                quest.id
+            );
+            for place in &quest.read_all {
+                ensure!(
+                    !local(place) || places.contains(place.as_str()),
+                    "{id}: quest {} reads unknown place {place}",
+                    quest.id
+                );
+            }
             for stage in quest.stages.values() {
                 key_ok(&stage.text_key)?;
                 for place in stage.guide.iter() {
@@ -2677,6 +2701,7 @@ fn check_condition(
         condition.has_item.is_some(),
         condition.gold_at_least.is_some(),
         condition.visited.is_some(),
+        condition.read_place.is_some(),
     ]
     .iter()
     .filter(|set| **set)

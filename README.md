@@ -461,6 +461,8 @@ carry `level_experience` and `next_level_experience`. Each level above the first
 up to level 30. `GET /hall-of-fame` lists the ten best characters, living or dead, by
 `score = 100 * level + 10 * days lived` with their wealth; a dead character's wealth shows as zero once
 anyone has taken something from the grave (`looted`).
+`GET /stats` is public and anonymous (`server_name`, `server_version`, `players` = living characters, `online` = polled
+in the last 30 s; `Access-Control-Allow-Origin: *`, cached 30 s) so the portal website can show it for each known server.
 
 Achievements (`src/achievements.rs`, migration `0053_achievements.sql`) are milestones a character
 reaches once: the first swing, craft, catch, kill, placed thing, spell, friend, exchange and quest stage,

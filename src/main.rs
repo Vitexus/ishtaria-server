@@ -32,6 +32,7 @@ mod portals;
 mod scenery;
 mod shops;
 mod social;
+mod stats;
 mod story;
 mod survival;
 mod terrain;
@@ -108,6 +109,22 @@ struct Config {
     /// Rate limits, access log and metrics (`[limits]`); the defaults suit a public server.
     #[serde(default)]
     limits: Option<guard::LimitsConfig>,
+    /// Oldest client this server still serves (`1.2.3`); announced in `/world` so a client can tell its
+    /// player to update. Default `0.1.0`.
+    #[serde(default)]
+    min_client_version: Option<String>,
+}
+
+const DEFAULT_MIN_CLIENT_VERSION: &str = "0.1.0";
+static MIN_CLIENT_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// One to four dot-separated decimal numbers, e.g. `0.6.3`.
+fn valid_version(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    (1..=4).contains(&parts.len())
+        && parts.iter().all(|part| {
+            !part.is_empty() && part.len() <= 9 && part.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 #[derive(Deserialize)]
@@ -139,6 +156,9 @@ struct World {
     atmosphere: sqlx::types::Json<Atmosphere>,
     #[sqlx(skip)]
     server_version: &'static str,
+    /// The oldest client version this server serves (`min_client_version` in `server.toml`).
+    #[sqlx(skip)]
+    min_client_version: String,
     #[sqlx(skip)]
     solar: atmosphere::Solar,
     #[sqlx(skip)]
@@ -259,6 +279,7 @@ fn app(state: AppState) -> Router {
         .merge(portals::routes())
         .merge(land::routes())
         .merge(hall::routes())
+        .merge(stats::routes())
         .merge(achievements::routes())
         .merge(social::routes())
         .merge(chat::routes())
@@ -288,6 +309,10 @@ async fn world(
     let mut world: World = sqlx::query_as("SELECT server_name, ruleset, seed, face_size, sha256, atmosphere FROM worlds LEFT JOIN heightmaps ON heightmaps.world_id = worlds.id WHERE worlds.id = $1")
         .bind(state.world_id).fetch_one(&state.pool).await?;
     world.server_version = env!("CARGO_PKG_VERSION");
+    world.min_client_version = MIN_CLIENT_VERSION
+        .get()
+        .map_or(DEFAULT_MIN_CLIENT_VERSION, String::as_str)
+        .to_owned();
     let stored_shift: i64 =
         sqlx::query_scalar("SELECT solar_offset_seconds FROM worlds WHERE id = $1")
             .bind(state.world_id)
@@ -466,6 +491,12 @@ async fn main() -> Result<()> {
         .await
         .context("cannot read server configuration")?;
     let cfg: Config = toml::from_str(&raw).context("invalid server configuration")?;
+    if let Some(minimum) = &cfg.min_client_version {
+        if !valid_version(minimum) {
+            bail!("min_client_version must look like 0.6.3, not {minimum:?}");
+        }
+        let _ = MIN_CLIENT_VERSION.set(minimum.clone());
+    }
     let name: ServerName = cfg.server_name.parse()?;
     let ruleset: RulesetVersion = cfg.ruleset.parse().map_err(anyhow::Error::msg)?;
     let listen: SocketAddr = cfg.listen.parse().context("invalid listen address")?;

@@ -14,6 +14,9 @@ database_url = "postgresql:///ishtaria?host=/var/run/postgresql"
 # policy = "approve"            # closed | approve (operator approves each pact) | open
 # allow_private_peers = false   # true only for development networks
 
+# Oldest client this server serves; announced in /world, an older client tells its player to update.
+# min_client_version = "0.1.0"
+
 # Protection of a public server (all optional; these are the defaults).
 # [limits]
 # auth_per_minute = 10          # registrations + logins per minute from one address

@@ -1,3 +1,10 @@
+ishtaria-server (0.6.1) unstable; urgency=medium
+
+  * Drinking: dry ground in a coarse river or lake cell is no longer fresh
+    water; only water the character could swim in (or a fountain) is.
+
+ -- Vítězslav Dvořák <cybervitexus@gmail.com>  Sat, 14 Nov 2026 20:00:00 +0100
+
 ishtaria-server (0.6.0) unstable; urgency=medium
 
   * Dialogue memory: the server remembers which dialogue nodes a

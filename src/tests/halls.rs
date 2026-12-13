@@ -167,3 +167,61 @@ async fn a_robbed_grave_takes_the_wealth_from_the_hall_of_fame(pool: PgPool) {
         .unwrap();
     assert_eq!(lifetime, 5_000_000);
 }
+
+#[sqlx::test]
+#[ignore = "requires DATABASE_URL pointing to PostgreSQL with CREATEDB permission"]
+async fn public_stats_count_living_and_online_characters(pool: PgPool) {
+    let _auth_test = AUTH_TESTS.acquire().await.unwrap();
+    let world_id = initialize_spawn_world(&pool).await;
+    let router = app(AppState {
+        pool: pool.clone(),
+        world_id,
+    });
+    let empty = response_json(request(&router, "/stats").await).await;
+    assert_eq!(
+        (empty["players"].as_i64(), empty["online"].as_i64()),
+        (Some(0), Some(0))
+    );
+
+    for name in ["alive-online", "alive-away", "dead-one", "banned-one"] {
+        sqlx::query("INSERT INTO players (world_id, username, password_hash) VALUES ($1, $2, 'x')")
+            .bind(world_id)
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE players SET last_seen_at = now() WHERE username IN ('alive-online', 'dead-one', 'banned-one')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE players SET last_seen_at = now() - interval '5 minutes' WHERE username = 'alive-away'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE players SET died_at = now(), death_cause = 'creature' WHERE username = 'dead-one'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE players SET banned_at = now() WHERE username = 'banned-one'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let response = request(&router, "/stats").await;
+    assert_eq!(
+        response.headers()["access-control-allow-origin"],
+        "*",
+        "the portal reads it from another origin"
+    );
+    let stats = response_json(response).await;
+    assert_eq!(
+        stats["players"], 2,
+        "dead and banned characters are not counted"
+    );
+    assert_eq!(stats["online"], 1, "only the one polled in the last 30 s");
+    assert!(stats["server_name"].is_string() && stats["server_version"].is_string());
+    assert!(stats.get("name").is_none(), "anonymous: no player names");
+}

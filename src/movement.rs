@@ -1840,10 +1840,10 @@ impl WalkingTerrain {
             let index = face * size * size
                 + ((vertical * size as f64) as usize).min(size - 1) * size
                 + ((horizontal * size as f64) as usize).min(size - 1);
-            match self.environment.biomes[index] {
-                1 | 2 => return WaterNear::Fresh,
-                0 => found = WaterNear::Salt,
-                _ => {}
+            // Only the sea is taken from the coarse cell. A river or lake cell is some 150 km wide: what is water in it
+            // is what `water_depth` (above) says, otherwise every dry spot of Uruk's river cell would let one drink.
+            if self.environment.biomes[index] == 0 {
+                found = WaterNear::Salt;
             }
         }
         found
@@ -2337,7 +2337,18 @@ impl WalkingTerrain {
             Some(surface) => (surface, 2),
             None => (f64::from(self.environment.water_m[index]), biome),
         };
-        let depth = level - self.height(point);
+        let ground = self.height(point);
+        let mut depth = level - ground;
+        // The coarse cell's water level says nothing about dry ground inside it (a floodplain, the bank of a
+        // river): only what `water_depth` calls water holds fish, so none swims above dry land.
+        if patch_water(point).is_none() {
+            let real = self.water_depth(point);
+            if real < MIN_WATER_DEPTH_M {
+                return None;
+            }
+            depth = depth.min(real);
+        }
+        let level = ground + depth;
         if depth < MIN_WATER_DEPTH_M {
             return None;
         }
@@ -5153,14 +5164,16 @@ mod tests {
     fn water_within_reach_is_fresh_salt_or_absent() {
         let _serial = serial();
         let here = [RADIUS, 0.0, 0.0];
-        assert_eq!(
-            terrain_with(80, 1, Vec::new()).water_near(here, 6.0),
-            WaterNear::Fresh
-        );
-        assert_eq!(
-            terrain_with(80, 2, Vec::new()).water_near(here, 6.0),
-            WaterNear::Fresh
-        );
+        // Dry ground in a lake or river cell is no water: only what `water_depth` knows is (the cell is some 150 km wide).
+        for biome in [1, 2] {
+            let mut terrain = terrain_with(80, biome, Vec::new());
+            terrain.environment.water_m.fill(environment::DRY);
+            assert_eq!(terrain.water_near(here, 6.0), WaterNear::None);
+            let ground = terrain.height([1.0, 0.0, 0.0]).round() as i32;
+            terrain.environment.elevation_m.fill(ground - 3);
+            terrain.environment.water_m.fill(ground + 3);
+            assert_eq!(terrain.water_near(here, 6.0), WaterNear::Fresh);
+        }
         assert_eq!(
             terrain_with(80, 0, Vec::new()).water_near(here, 6.0),
             WaterNear::Salt
@@ -5174,6 +5187,9 @@ mod tests {
         let size = terrain.environment.face_size;
         let (face, _, _) = coordinates([1.0, 0.0, 0.0]);
         terrain.environment.biomes[face * size * size..(face + 1) * size * size].fill(1);
+        let ground = terrain.height([1.0, 0.0, 0.0]).round() as i32;
+        terrain.environment.elevation_m.fill(ground - 3);
+        terrain.environment.water_m[face * size * size..(face + 1) * size * size].fill(ground + 3);
         assert_eq!(terrain.water_near(here, 6.0), WaterNear::Fresh);
         assert_eq!(
             terrain.water_near([-RADIUS, 0.0, 0.0], 6.0),

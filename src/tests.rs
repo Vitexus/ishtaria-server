@@ -1774,6 +1774,7 @@ fn config() -> Config {
         federation: None,
         monetization: None,
         limits: None,
+        min_client_version: None,
     }
 }
 
@@ -1868,6 +1869,7 @@ async fn imported_map_survives_restart_and_http_roundtrip(pool: PgPool) {
     assert!(text.contains("\"seed\":\"42\""));
     let document: serde_json::Value = serde_json::from_slice(&metadata).unwrap();
     assert_eq!(document["server_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(document["min_client_version"], DEFAULT_MIN_CLIENT_VERSION);
     let solar = &document["solar"];
     assert_eq!(solar["version"], 1);
     let seconds = solar["unix_seconds"].as_f64().unwrap();
@@ -2157,4 +2159,25 @@ async fn set_gold(pool: &PgPool, player_id: Option<i64>, amount: i64) {
 async fn gold_of(pool: &PgPool, player_id: i64) -> i64 {
     sqlx::query_scalar("SELECT coalesce(sum(quantity), 0)::bigint FROM player_inventory WHERE player_id = $1 AND item_id = 'gold'")
         .bind(player_id).fetch_one(pool).await.unwrap()
+}
+
+#[test]
+fn min_client_version_must_be_dotted_numbers() {
+    for good in ["0", "0.6", "0.6.3", "1.2.3.4"] {
+        assert!(valid_version(good), "{good}");
+    }
+    for bad in [
+        "",
+        ".",
+        "1.",
+        ".1",
+        "1..2",
+        "1.2.3.4.5",
+        "v1.2",
+        "1.2-rc",
+        "1.2.x",
+        "1234567890.1",
+    ] {
+        assert!(!valid_version(bad), "{bad}");
+    }
 }
