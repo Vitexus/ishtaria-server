@@ -503,6 +503,27 @@ fn a_character_tells_a_knowledge_card_and_the_card_is_validated() {
 }
 
 #[test]
+fn a_repaired_model_keeps_the_pinned_identity_of_its_disk() {
+    let a = scratch("model-identity");
+    base(&a, "zeta", "1.0.0", "");
+    write(
+        &a,
+        "npcs/n.yaml",
+        "- {id: hermit, name_key: npc.hermit, place: hut, character: {pack: retro, skin: humanMaleA, model: media/models/hermit.glb}, dialogue: hermit}\n",
+    );
+    write(&a, "media/models/hermit.glb", "glTF");
+    let pinned = Story::load(std::slice::from_ref(&a), false).unwrap();
+    write(&a, "media/models/hermit.glb", "glTF repaired");
+    let repaired = Story::load(std::slice::from_ref(&a), false).unwrap();
+    assert_eq!(pinned.disks, repaired.disks);
+    assert_ne!(
+        pinned.media["zeta/media/models/hermit.glb"].1,
+        repaired.media["zeta/media/models/hermit.glb"].1,
+        "clients must still see that the file changed"
+    );
+}
+
+#[test]
 fn an_npc_model_is_shipped_validated_and_announced() {
     let a = scratch("model");
     base(&a, "zeta", "1.0.0", "");

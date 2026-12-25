@@ -1622,10 +1622,11 @@ impl Disk {
             );
             let bytes = fs::read(&path)?;
             let digest = format!("{:x}", Sha256::digest(&bytes));
-            // Spoken lines are presentation (like UI language): they are served and size-checked,
-            // but must not change the world's pinned datadisk identity. Otherwise shipping a
-            // Piper dub for an already-generated world makes the story unload.
-            if !relative.starts_with("media/voice/") {
+            // Spoken lines and 3D models are presentation (like UI language): they are served and
+            // size-checked, but must not change the world's pinned datadisk identity. Otherwise
+            // shipping a Piper dub or a repaired model for an already-generated world makes the
+            // story unload. Walking meshes are read from the installed files at every start.
+            if !relative.starts_with("media/voice/") && !relative.ends_with(".glb") {
                 hasher.update((relative.len() as u64).to_le_bytes());
                 hasher.update(relative.as_bytes());
                 hasher.update(digest.as_bytes());
