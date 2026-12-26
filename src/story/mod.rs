@@ -120,6 +120,8 @@ pub struct Story {
     /// The rivers of the disks' real planet: qualified id, the unit directions of the course and the width of the water
     /// (metres) at each.
     pub rivers: Vec<(String, Vec<[f64; 3]>, Vec<f64>)>,
+    /// The depth of the bed of those of `rivers` that are built canals (`River::bed_m`), by their qualified id.
+    pub canal_beds: std::collections::HashMap<String, f64>,
     /// The houses of the generated settlements one of the disks defines: (disk id, styles).
     pub settlement_houses: Option<(String, Vec<disk::HouseStyle>)>,
     /// The real planet one of the disks defines, when any.
@@ -510,6 +512,9 @@ impl Story {
             story.settlement_houses = Some((id.clone(), disk.manifest.settlement_houses.clone()));
         }
         for river in &disk.rivers {
+            if let Some(bed_m) = river.bed_m {
+                story.canal_beds.insert(qualify(&id, &river.id), bed_m);
+            }
             story
                 .rivers
                 .push((qualify(&id, &river.id), river.directions(), river.widths()));

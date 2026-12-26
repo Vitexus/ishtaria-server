@@ -732,6 +732,16 @@ pub(super) fn trail_generation() -> usize {
     TRAIL_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Props that can be cut down (wooden fences). Their round colliders are the statics named `{id}.{k}`.
+static HARVEST_PROPS: std::sync::RwLock<(String, Vec<WorldObject>)> =
+    std::sync::RwLock::new((String::new(), Vec::new()));
+
+pub(super) fn set_harvest_props(key: String, props: Vec<WorldObject>) {
+    if let Ok(mut harvest) = HARVEST_PROPS.write() {
+        *harvest = (key, props);
+    }
+}
+
 pub(super) fn set_statics(key: String, obstacles: Vec<WorldObject>) {
     if let Ok(mut statics) = STATICS.write() {
         *statics = (key, obstacles);
@@ -1240,6 +1250,7 @@ impl Rivers {
 /// A river of a datadisk's real planet (`rivers/*.yaml`) as the server and the client carve it: a polyline of great-circle
 /// segments of `width_m` water, in the same channel profile as the coarse rivers.
 struct DiskRiverLine {
+    bed_m: Option<f64>,
     id: String,
     points: Vec<[f64; 3]>,
     widths_m: Vec<f64>,
@@ -1249,8 +1260,13 @@ struct DiskRiverLine {
 struct DiskRivers {
     lines: Vec<DiskRiverLine>,
     segments: Vec<RiverSegment>,
+    /// How deep the bed of each segment is carved, and whether it is a built canal (`River::bed_m`).
+    beds: Vec<(f64, bool)>,
     /// Segments by the grid cell they pass through (`river_bucket`).
     cells: HashMap<usize, Vec<usize>>,
+    /// The built canals alone, in cells small enough for the many short runs of a city.
+    built_cells: HashMap<usize, Vec<usize>>,
+    widest_built_reach_m: f64,
     /// The widest reach of a segment: how far a probe must look for a channel over a cell edge.
     widest_reach_m: f64,
 }
@@ -1262,23 +1278,45 @@ const RIVER_GRID: usize = 2048;
 /// The water of a river is this part of its carved reach wide (the channel is deeper than `RIVER_LEVEL_M` inside it).
 const DISK_RIVER_WATER_SHARE: f64 = 1.3;
 
-fn river_bucket(direction: [f64; 3]) -> usize {
+/// The same for built canals: cells about 80 m across.
+const CANAL_GRID: usize = 131_072;
+
+fn river_bucket(direction: [f64; 3], grid: usize) -> usize {
     let (face, horizontal, vertical) = coordinates(direction);
-    let cell = |value: f64| ((value * RIVER_GRID as f64) as usize).min(RIVER_GRID - 1);
-    face * RIVER_GRID * RIVER_GRID + cell(vertical) * RIVER_GRID + cell(horizontal)
+    let cell = |value: f64| ((value * grid as f64) as usize).min(grid - 1);
+    face * grid * grid + cell(vertical) * grid + cell(horizontal)
 }
 
-/// Installs the rivers of the story's disks (id, unit directions of the course, width of the water at each point).
-pub(super) fn set_rivers(_key: String, rivers: Vec<(String, Vec<[f64; 3]>, Vec<f64>)>) {
+/// One river of a disk: id, unit directions of the course, width of the water at each point and, for a built canal,
+/// the depth of its bed.
+pub(super) type DiskRiver = (String, Vec<[f64; 3]>, Vec<f64>, Option<f64>);
+
+/// Installs the rivers of the story's disks.
+pub(super) fn set_rivers(_key: String, rivers: Vec<DiskRiver>) {
     let mut built = DiskRivers::default();
-    for (id, points, widths_m) in rivers {
+    for (id, points, widths_m, bed_m) in rivers {
         for (index, pair) in points.windows(2).enumerate() {
             let reach_m = (widths_m[index] + widths_m[index + 1]) / 2.0 / DISK_RIVER_WATER_SHARE;
-            built.widest_reach_m = built.widest_reach_m.max(reach_m);
+            let (widest, cells, grid, step_m) = if bed_m.is_some() {
+                (
+                    &mut built.widest_built_reach_m,
+                    &mut built.built_cells,
+                    CANAL_GRID,
+                    20.0,
+                )
+            } else {
+                (
+                    &mut built.widest_reach_m,
+                    &mut built.cells,
+                    RIVER_GRID,
+                    RIVER_INDEX_STEP_M / 2.0,
+                )
+            };
+            *widest = widest.max(reach_m);
             let segment = built.segments.len();
             let samples = (length(std::array::from_fn(|axis| pair[1][axis] - pair[0][axis]))
                 * RADIUS
-                / (RIVER_INDEX_STEP_M / 2.0))
+                / step_m)
                 .ceil()
                 .max(1.0) as usize;
             for step in 0..=samples {
@@ -1286,7 +1324,7 @@ pub(super) fn set_rivers(_key: String, rivers: Vec<(String, Vec<[f64; 3]>, Vec<f
                 let point = unit(std::array::from_fn(|axis| {
                     pair[0][axis] + (pair[1][axis] - pair[0][axis]) * t
                 }));
-                let listed = built.cells.entry(river_bucket(point)).or_default();
+                let listed = cells.entry(river_bucket(point, grid)).or_default();
                 if listed.last() != Some(&segment) {
                     listed.push(segment);
                 }
@@ -1296,8 +1334,12 @@ pub(super) fn set_rivers(_key: String, rivers: Vec<(String, Vec<[f64; 3]>, Vec<f
                 to: pair[1],
                 reach_m,
             });
+            built
+                .beds
+                .push((bed_m.unwrap_or(RIVER_BED_M), bed_m.is_some()));
         }
         built.lines.push(DiskRiverLine {
+            bed_m,
             id,
             points,
             widths_m,
@@ -1313,6 +1355,9 @@ pub(super) fn set_rivers(_key: String, rivers: Vec<(String, Vec<[f64; 3]>, Vec<f
 #[derive(Clone, Debug, serde::Serialize)]
 pub(super) struct RiverInfo {
     pub id: String,
+    /// Depth of the bed of a built canal (`River::bed_m`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bed_m: Option<f64>,
     pub points: Vec<[f64; 3]>,
 }
 
@@ -1327,6 +1372,7 @@ pub(super) fn announced_rivers() -> Vec<RiverInfo> {
             .iter()
             .map(|line| RiverInfo {
                 id: line.id.clone(),
+                bed_m: line.bed_m,
                 points: line
                     .points
                     .iter()
@@ -1344,8 +1390,23 @@ pub(super) fn announced_rivers() -> Vec<RiverInfo> {
     })
 }
 
-/// Metres the rivers of the disks carve into the ground in a direction (0 away from every river).
+/// Metres the rivers and canals of the disks carve into the ground in a direction (0 away from every one).
 fn disk_river_carve(direction: [f64; 3]) -> f64 {
+    disk_carve(direction, true)
+}
+
+/// What a landscape patch lets the disks carve into its ground: built canals always, natural rivers only across a
+/// plain patch (`patch_lets_rivers_through`), and nothing where the patch has water of its own.
+fn patch_carve(direction: [f64; 3]) -> f64 {
+    let carve = disk_carve(direction, patch_lets_rivers_through(direction));
+    if carve > 0.0 && patch_water(direction).is_some() {
+        0.0
+    } else {
+        carve
+    }
+}
+
+fn disk_carve(direction: [f64; 3], natural: bool) -> f64 {
     let Ok(stored) = DISK_RIVERS.read() else {
         return 0.0;
     };
@@ -1359,33 +1420,46 @@ fn disk_river_carve(direction: [f64; 3]) -> f64 {
     };
     let east = unit(cross(reference, direction));
     let north = cross(direction, east);
-    let probe = rivers.widest_reach_m / RADIUS;
-    let mut cells = vec![river_bucket(direction)];
-    for (axis, sign) in [(east, 1.0), (east, -1.0), (north, 1.0), (north, -1.0)] {
-        let cell = river_bucket(unit(std::array::from_fn(|index| {
-            direction[index] + axis[index] * probe * sign
-        })));
-        if !cells.contains(&cell) {
-            cells.push(cell);
-        }
-    }
     let mut deepest: f64 = 0.0;
-    for cell in cells {
-        for &index in rivers.cells.get(&cell).map(Vec::as_slice).unwrap_or(&[]) {
-            let segment = &rivers.segments[index];
-            let along: [f64; 3] = std::array::from_fn(|axis| segment.to[axis] - segment.from[axis]);
-            let offset: [f64; 3] = std::array::from_fn(|axis| direction[axis] - segment.from[axis]);
-            let t = (dot(offset, along) / dot(along, along)).clamp(0.0, 1.0);
-            let nearest = unit(std::array::from_fn(|axis| {
-                segment.from[axis] + along[axis] * t
-            }));
-            let distance =
-                length(std::array::from_fn(|axis| direction[axis] - nearest[axis])) * RADIUS;
-            if distance >= segment.reach_m {
-                continue;
+    for (index, grid, widest_m) in [
+        (&rivers.cells, RIVER_GRID, rivers.widest_reach_m),
+        (&rivers.built_cells, CANAL_GRID, rivers.widest_built_reach_m),
+    ] {
+        if index.is_empty() || (grid == RIVER_GRID && !natural) {
+            continue;
+        }
+        let probe = widest_m / RADIUS;
+        let mut cells = vec![river_bucket(direction, grid)];
+        for (axis, sign) in [(east, 1.0), (east, -1.0), (north, 1.0), (north, -1.0)] {
+            let cell = river_bucket(
+                unit(std::array::from_fn(|i| {
+                    direction[i] + axis[i] * probe * sign
+                })),
+                grid,
+            );
+            if !cells.contains(&cell) {
+                cells.push(cell);
             }
-            let x = distance / segment.reach_m;
-            deepest = deepest.max(RIVER_BED_M * (1.0 - x * x * (3.0 - 2.0 * x)));
+        }
+        for cell in cells {
+            for &number in index.get(&cell).map(Vec::as_slice).unwrap_or(&[]) {
+                let segment = &rivers.segments[number];
+                let along: [f64; 3] =
+                    std::array::from_fn(|axis| segment.to[axis] - segment.from[axis]);
+                let offset: [f64; 3] =
+                    std::array::from_fn(|axis| direction[axis] - segment.from[axis]);
+                let t = (dot(offset, along) / dot(along, along)).clamp(0.0, 1.0);
+                let nearest = unit(std::array::from_fn(|axis| {
+                    segment.from[axis] + along[axis] * t
+                }));
+                let distance =
+                    length(std::array::from_fn(|axis| direction[axis] - nearest[axis])) * RADIUS;
+                if distance >= segment.reach_m {
+                    continue;
+                }
+                let x = distance / segment.reach_m;
+                deepest = deepest.max(rivers.beds[number].0 * (1.0 - x * x * (3.0 - 2.0 * x)));
+            }
         }
     }
     deepest
@@ -1892,6 +1966,16 @@ impl WalkingTerrain {
 
     /// The generated object with this id, ignoring harvesting.
     pub(super) fn object_cell_by_id(&self, id: &str) -> Option<WorldObject> {
+        if id.contains('#') {
+            let key = format!(
+                "{}:{}",
+                self.environment.seed, self.environment.heightmap_sha256
+            );
+            let props = HARVEST_PROPS.read().ok()?;
+            return (props.0 == key)
+                .then(|| props.1.iter().find(|prop| prop.id == id).cloned())
+                .flatten();
+        }
         let mut parts = id.rsplitn(4, ':');
         let row: i32 = parts.next()?.parse().ok()?;
         let column: i32 = parts.next()?.parse().ok()?;
@@ -1929,7 +2013,15 @@ impl WalkingTerrain {
         }
     }
 
-    fn is_removed(&self, id: &str) -> bool {
+    /// Whether a prop or a collider of it has been cut down.
+    fn is_felled(&self, collider: &str) -> bool {
+        collider.contains('#')
+            && collider
+                .rsplit_once('.')
+                .is_some_and(|(prop, _)| self.is_removed(prop))
+    }
+
+    pub(super) fn is_removed(&self, id: &str) -> bool {
         self.removed.0.read().is_ok_and(|removed| {
             removed
                 .get(id)
@@ -2123,12 +2215,10 @@ impl WalkingTerrain {
         // lies at -3 m on dry steppe); only over the coarse sea is its ground below sea level under water.
         // The client's `_detail_water_km` keeps the same rule, so there is no water the player cannot see.
         if patch_dry(direction) {
-            // A canal of the datadisk crossing a plain patch (the carve is already in `height`).
-            if patch_lets_rivers_through(direction) {
-                let canal = (disk_river_carve(direction) - RIVER_LEVEL_M).max(0.0);
-                if canal > 0.0 {
-                    return canal;
-                }
+            // A canal of the datadisk inside the patch (the carve is already in `height`).
+            let canal = (patch_carve(direction) - RIVER_LEVEL_M).max(0.0);
+            if canal > 0.0 {
+                return canal;
             }
             return if self.environment.biomes[index] == 0 {
                 (-height).max(0.0)
@@ -2185,6 +2275,10 @@ impl WalkingTerrain {
     }
 
     fn surface(&self, direction: [f64; 3]) -> Option<f64> {
+        // A bridge deck is ground, whatever flows under it.
+        if let Some(deck) = bridge_height(direction) {
+            return Some(deck);
+        }
         // A river of a landscape patch is no ground to stand scenery on.
         if patch_water(direction).is_some() {
             return None;
@@ -2195,7 +2289,7 @@ impl WalkingTerrain {
         // Below 0 m it is still land unless the coarse cell is the sea (the rule of `water_depth`).
         if patch_dry(direction) {
             let height = self.height(direction);
-            if patch_lets_rivers_through(direction) && disk_river_carve(direction) > RIVER_LEVEL_M {
+            if patch_carve(direction) > RIVER_LEVEL_M {
                 return None;
             }
             let sea = self.environment.biomes[self.cell_index(direction)] == 0;
@@ -2235,13 +2329,7 @@ impl WalkingTerrain {
         let base = self.strip_height(direction);
         bridge_height(direction).unwrap_or_else(|| {
             patch_height(direction, base)
-                .map(|ground| {
-                    if patch_lets_rivers_through(direction) {
-                        ground - disk_river_carve(direction)
-                    } else {
-                        ground
-                    }
-                })
+                .map(|ground| ground - patch_carve(direction))
                 .unwrap_or_else(|| base - self.river_carve(direction))
         })
     }
@@ -3218,6 +3306,7 @@ impl WalkingTerrain {
                     statics
                         .1
                         .iter()
+                        .filter(|obstacle| !self.is_felled(&obstacle.id))
                         .filter(|obstacle| {
                             (0..3).all(|axis| {
                                 (obstacle.position[axis] - point[axis]).abs()
@@ -3609,7 +3698,11 @@ pub(super) async fn world_objects(
         memorials,
         npcs,
         areas: super::story::world::areas_near(&state, point).await,
-        props: super::story::world::props_near(&state, point).await,
+        props: super::story::world::props_near(&state, point)
+            .await
+            .into_iter()
+            .filter(|prop| !terrain.is_removed(&prop.id))
+            .collect(),
         terrains: super::story::world::terrains_near(&state, point).await,
         loot: super::loot::near(&state, point, player_id)
             .await
@@ -4678,6 +4771,48 @@ mod tests {
     }
 
     #[test]
+    fn a_felled_fence_no_longer_blocks_the_way() {
+        let _serial = serial();
+        let pixels = vec![legacy_sample(60); 16 * 16 * 6];
+        let environment = environment::generate(16, &pixels, "42", "test").unwrap();
+        let terrain = WalkingTerrain {
+            size: 16,
+            pixels,
+            environment,
+            catalog: Vec::new(),
+            removed: Default::default(),
+            rivers: Default::default(),
+        };
+        let key = "42:test".to_owned();
+        let point = [0.6 * RADIUS, 0.0, 0.8 * RADIUS];
+        let object = |id: &str| WorldObject {
+            id: id.to_owned(),
+            model: String::new(),
+            position: point,
+            scale_m: 1.0,
+            yaw: 0.0,
+            collision_radius_m: 1.0,
+            biome: 4,
+            ground_offset_m: 0.0,
+        };
+        set_harvest_props(key.clone(), vec![object("disk:village#building1")]);
+        set_statics(key, vec![object("disk:village#building1.0")]);
+        let blocks = || {
+            terrain
+                .walking_objects(point, 1)
+                .iter()
+                .any(|found| found.id == "disk:village#building1.0")
+        };
+        assert!(blocks());
+        assert!(terrain.object_by_id("disk:village#building1").is_some());
+        terrain.mark_removed("disk:village#building1", unix_now() + 60, None);
+        let (standing, found) = (blocks(), terrain.object_by_id("disk:village#building1"));
+        set_statics(String::new(), Vec::new());
+        set_harvest_props(String::new(), Vec::new());
+        assert!(!standing && found.is_none());
+    }
+
+    #[test]
     fn every_zeroad_model_of_the_catalog_is_used_by_the_generator_or_a_datadisk() {
         let _serial = serial();
         // Overlay-only: water plants and the crocodile need a datadisk's water-hole, and the two flock animals
@@ -5224,6 +5359,7 @@ mod tests {
                     "test-canal:canal".to_owned(),
                     vec![at(-0.01, 0.0), at(0.0, 0.0), at(0.01, 0.0)],
                     vec![100.0; 3],
+                    None,
                 )],
             );
             // The character swims here, so there is water to drink as well, not "no fresh water within reach".
@@ -5478,6 +5614,7 @@ mod tests {
                 "test:canal".to_owned(),
                 vec![at(-degrees), at(0.0), at(degrees)],
                 vec![20.0; 3],
+                None,
             )],
         );
         set_patches("42:waterhole".into(), vec![patch(None)]);
@@ -6405,6 +6542,7 @@ mod tests {
                 "test:river".to_owned(),
                 vec![at(70.0, 100.0), at(70.2, 100.0), at(70.4, 100.0)],
                 vec![100.0; 3],
+                None,
             )],
         );
         let middle = disk_river_carve(at(70.1, 100.0));
@@ -6417,6 +6555,19 @@ mod tests {
         assert_eq!(disk_river_carve(at(70.1, 100.0 + 90.0 * lon_step)), 0.0);
         // Beyond the ends there is no river.
         assert_eq!(disk_river_carve(at(70.6, 100.0)), 0.0);
+        // A built canal has its own depth and is found in the fine grid.
+        set_rivers(
+            "test".to_owned(),
+            vec![(
+                "test:canal".to_owned(),
+                vec![at(70.0, 100.0), at(70.01, 100.0)],
+                vec![7.0; 2],
+                Some(1.6),
+            )],
+        );
+        assert!((disk_river_carve(at(70.005, 100.0)) - 1.6).abs() < 1e-3);
+        assert!(patch_carve(at(70.005, 100.0)) > RIVER_LEVEL_M);
+        assert_eq!(disk_river_carve(at(70.005, 100.0 + 20.0 * lon_step)), 0.0);
         set_rivers("test".to_owned(), Vec::new());
         assert_eq!(disk_river_carve(at(70.1, 100.0)), 0.0);
         assert!(announced_rivers().is_empty());

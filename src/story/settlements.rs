@@ -86,6 +86,11 @@ pub struct WorldProp {
     /// A structure the player can read standing at it (`POST /story/places/{id}/read`; the id is the place's).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub readable: bool,
+    /// Set when the prop can be cut down (a wooden fence), with the distance from its middle to its ends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) harvest: Option<crate::gathering::HarvestInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collision_radius_m: Option<f64>,
 }
 
 fn manifest(id: &str, name: &str) -> Manifest {
@@ -478,6 +483,8 @@ pub struct Built {
     pub bridges: Vec<crate::movement::BridgeDeck>,
     /// Plots of passable buildings (fields, orchards): no wild tree, rock or plant grows in them.
     pub fields: Vec<crate::movement::FieldPlot>,
+    /// Props a character can cut down, found by their id.
+    pub harvestable: Vec<WorldObject>,
 }
 
 fn to_props(
@@ -533,6 +540,8 @@ fn to_props(
             vehicle: None,
             visible_m: None,
             readable: false,
+            harvest: None,
+            collision_radius_m: None,
         });
     }
 }
@@ -616,7 +625,7 @@ fn build_structure(
         crate::movement::RADIUS,
     );
     let radial = ground_point.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let position = direction.map(|v| v * radial);
+    let position = direction.map(|v| v * (radial - structure.sink_m.unwrap_or(0.0)));
     built.props.push(WorldProp {
         id: id.to_owned(),
         model: model.clone(),
@@ -627,9 +636,36 @@ fn build_structure(
         vehicle: structure.vehicle.clone(),
         visible_m: Some(structure.visible_m.unwrap_or(600.0)),
         readable: structure.about.is_some(),
+        harvest: None,
+        collision_radius_m: None,
     });
+    if let Some(deck) = &structure.deck {
+        // The model's +X, turned by `yaw` about the vertical axis, in metres east and north.
+        let bank = |along: f64| {
+            scenery::world_from_local(
+                site.direction,
+                east + along * cos,
+                north - along * sin,
+                |direction| ground.level(direction),
+                crate::movement::RADIUS,
+            )
+        };
+        let ((from, from_point), (to, to_point)) =
+            (bank(-deck.length_m / 2.0), bank(deck.length_m / 2.0));
+        let height = |point: [f64; 3]| {
+            point.iter().map(|v| v * v).sum::<f64>().sqrt() - crate::movement::RADIUS
+        };
+        built.bridges.push(crate::movement::BridgeDeck {
+            from,
+            to,
+            half_width_m: deck.width_m / 2.0,
+            from_height_m: height(from_point),
+            to_height_m: height(to_point),
+            sag_m: 0.0,
+        });
+    }
     // Harbour ships skip mesh colliders (same as generated at-sea props); docks on land keep them.
-    if !structure.at_sea && !structure.on_water {
+    if !structure.at_sea && !structure.on_water && structure.deck.is_none() {
         built.colliders.push(WorldObject {
             id: format!("{id}#structure"),
             model,
@@ -718,10 +754,25 @@ fn build_buildings(
             crate::movement::RADIUS,
         );
         let id = format!("{place}#building{number}");
+        let model = format!("{}{disk}:{}", crate::movement::STRUCTURE_PREFIX, item.model);
+        let harvest = crate::gathering::harvest_info(&model);
+        let reach = harvest.as_ref().map(|_| width.max(depth) / 2.0);
+        if let Some(reach) = reach {
+            built.harvestable.push(WorldObject {
+                id: id.clone(),
+                model: model.clone(),
+                position,
+                scale_m: 1.0,
+                yaw,
+                collision_radius_m: reach,
+                biome: 4,
+                ground_offset_m: 0.0,
+            });
+        }
         let largest = item.scale.iter().copied().fold(0.0, f64::max);
         built.props.push(WorldProp {
             id: id.clone(),
-            model: format!("{}{disk}:{}", crate::movement::STRUCTURE_PREFIX, item.model),
+            model,
             position,
             yaw,
             scale_m: largest,
@@ -729,6 +780,8 @@ fn build_buildings(
             vehicle: None,
             visible_m: Some(BUILDING_VISIBLE_M),
             readable: false,
+            harvest,
+            collision_radius_m: reach,
         });
         if item.passable {
             let (axis_x, axis_z) = scenery::client_axes(site.direction);
@@ -937,6 +990,8 @@ fn lay_bridges(
             vehicle: None,
             visible_m: Some(120.0),
             readable: false,
+            harvest: None,
+            collision_radius_m: None,
         });
         built.bridges.push(crate::movement::BridgeDeck {
             from,
@@ -1157,6 +1212,8 @@ fn lay_stones(
             vehicle: None,
             visible_m: None,
             readable: false,
+            harvest: None,
+            collision_radius_m: None,
         });
     }
 }

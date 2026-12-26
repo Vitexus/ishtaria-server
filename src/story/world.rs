@@ -425,7 +425,17 @@ async fn build(
             .await
             .map_err(|_| anyhow::anyhow!("terrain patch loading panicked"))??;
     movement::set_patches(format!("{seed}:{heightmap}"), patches);
-    movement::set_rivers(format!("{seed}:{heightmap}"), story.rivers.clone());
+    movement::set_rivers(
+        format!("{seed}:{heightmap}"),
+        story
+            .rivers
+            .iter()
+            .map(|(id, points, widths_m)| {
+                let bed_m = story.canal_beds.get(id).copied();
+                (id.clone(), points.clone(), widths_m.clone(), bed_m)
+            })
+            .collect(),
+    );
     crate::atmosphere::set_astronomy(story.infos.iter().find_map(|info| info.astronomy));
     let built = super::settlements::finish(&mut story, &mut sites, terrain.as_ref(), &seed)?;
     let props = built.props;
@@ -452,6 +462,7 @@ async fn build(
         wildlife_zones(&story, &sites),
     );
     movement::set_statics(format!("{seed}:{heightmap}"), colliders);
+    movement::set_harvest_props(format!("{seed}:{heightmap}"), built.harvestable);
     movement::set_bridges(built_bridges);
     movement::set_farms(format!("{seed}:{heightmap}"), farms);
     Ok(StoryWorld {
@@ -1400,6 +1411,8 @@ mod door_tests {
             vehicle: None,
             visible_m: None,
             readable: false,
+            harvest: None,
+            collision_radius_m: None,
         }
     }
 

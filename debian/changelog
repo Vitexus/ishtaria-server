@@ -1,3 +1,12 @@
+ishtaria-server (0.6.2) unstable; urgency=medium
+
+  * Wooden palisades of villages can be chopped with an axe for oak logs.
+  * Datadisk bridges can have a walkable deck and be sunk into the ground
+    (deck, sink_m).
+  * Datadisk rivers can be built canals carved into the terrain (bed_m).
+
+ -- Vítězslav Dvořák <cybervitexus@gmail.com>  Sat, 26 Dec 2026 12:00:00 +0100
+
 ishtaria-server (0.6.1) unstable; urgency=medium
 
   * Drinking: dry ground in a coarse river or lake cell is no longer fresh

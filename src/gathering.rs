@@ -132,7 +132,7 @@ fn recipes() -> &'static Recipes {
 }
 
 /// What a client may know about a harvestable object.
-#[derive(Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub(super) struct HarvestInfo {
     pub(super) kind: &'static str,
     /// The best tool, and every tool that works.
@@ -950,6 +950,23 @@ mod unit_tests {
         assert!(!matches("nature.tree_*_fall", "nature.tree_simple"));
         assert!(matches("nature.oak", "nature.oak") && !matches("nature.oak", "nature.oak2"));
         assert!(!matches("a*b", "a"));
+    }
+
+    #[test]
+    fn wooden_palisades_of_a_datadisk_can_be_cut_down_but_not_their_gate() {
+        let palisade = |name: &str| {
+            harvest_info(&format!(
+                "disk:gilgamesh:media/models/architecture/zeroad/{name}.glb"
+            ))
+        };
+        for name in ["palisade_long", "palisade_medium", "palisade_short"] {
+            assert_eq!(
+                palisade(name).map(|info| info.kind),
+                Some("fence"),
+                "{name}"
+            );
+        }
+        assert!(palisade("palisade_gate_open").is_none());
     }
 
     #[test]

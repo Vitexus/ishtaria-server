@@ -1693,12 +1693,25 @@ fn a_structure_is_shipped_validated_and_excludes_generated_scenery() {
             .unwrap()
             .on_water
     );
+    with_structure(", deck: {length_m: 40, width_m: 4}");
+    let bridge = Story::load(std::slice::from_ref(&a), false).unwrap();
+    let deck = bridge.anchors[0]
+        .place
+        .structure
+        .as_ref()
+        .unwrap()
+        .deck
+        .as_ref()
+        .unwrap();
+    assert_eq!((deck.length_m, deck.width_m), (40.0, 4.0));
     for bad in [
         ", scale_m: 0",
         ", scale_m: 500",
         ", visible_m: 10",
         ", offset_m: [9000, 0]",
         ", ground_m: [0, 5000]",
+        ", deck: {length_m: 1, width_m: 4}",
+        ", deck: {length_m: 40}",
         ", collision: media/other/hut.glb",
         ", surprise: 1",
     ] {

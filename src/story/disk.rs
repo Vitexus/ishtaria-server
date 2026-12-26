@@ -246,6 +246,10 @@ pub struct Trail {
 pub struct River {
     pub id: String,
     pub points: Vec<[f64; 3]>,
+    /// A built canal: its bed lies this many metres below the ground, and it is carved inside landscape patches too
+    /// (the canals of a city, finer than a patch's raster). A natural river has none.
+    #[serde(default)]
+    pub bed_m: Option<f64>,
 }
 
 /// A `rivers/*.yaml` file: one river, or a list of them (a drainage network is thousands of short rivers).
@@ -265,6 +269,9 @@ pub const MAX_RIVER_POINTS_TOTAL: usize = 200_000;
 /// drawn at their real width instead of being widened to ten metres.
 pub const MIN_RIVER_WIDTH_M: f64 = 1.0;
 pub const MAX_RIVER_WIDTH_M: f64 = 400.0;
+/// The shallowest and deepest bed of a built canal (`River::bed_m`).
+pub const MIN_CANAL_BED_M: f64 = 0.8;
+pub const MAX_CANAL_BED_M: f64 = 4.0;
 
 impl River {
     /// The unit directions of the course, in the frame of `Geo::direction`.
@@ -511,6 +518,13 @@ pub struct Structure {
     pub ground_m: Option<[f64; 2]>,
     /// Distance up to which the server announces the structure (default 600).
     pub visible_m: Option<f64>,
+    /// A flat way over water the structure carries, such as a footbridge over a canal: characters walk on it as on
+    /// ground, and the structure gets no collider.
+    #[serde(default)]
+    pub deck: Option<Deck>,
+    /// Metres the model is set into the ground: a bridge whose arches hang into its canal (default 0).
+    #[serde(default)]
+    pub sink_m: Option<f64>,
     /// Stand at mean sea level (ships, floating docks) instead of on the terrain.
     #[serde(default)]
     pub at_sea: bool,
@@ -526,6 +540,17 @@ pub struct Structure {
     pub about: Option<String>,
     /// An achievement of the disk (`achievements.yaml`) the player earns by reading `about` there.
     pub achievement: Option<String>,
+}
+
+/// The walkable deck of a bridge (`deck` of a structure): it runs along the model's X axis, centred on the model's
+/// origin, and lies level with the ground at each of its two ends.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Deck {
+    /// Metres from one bank to the other.
+    pub length_m: f64,
+    /// Walkable width in metres.
+    pub width_m: f64,
 }
 
 /// What makes a structure a vehicle (`vehicle` of a structure). Vehicles differ only in how fast they go and in the clip
@@ -1885,7 +1910,12 @@ impl Disk {
                             .all(|v| v.is_finite() && v.abs() <= 2000.0))
                         && structure.ground_m.map_or(true, |point| point
                             .iter()
-                            .all(|v| v.is_finite() && v.abs() <= 1000.0)),
+                            .all(|v| v.is_finite() && v.abs() <= 1000.0))
+                        && in_range(structure.sink_m, -2.0, 10.0)
+                        && structure.deck.as_ref().map_or(true, |deck| {
+                            (2.0..=200.0).contains(&deck.length_m)
+                                && (1.0..=20.0).contains(&deck.width_m)
+                        }),
                     "{id}: place {} has a structure value out of range",
                     place.id
                 );
@@ -2086,8 +2116,12 @@ impl Disk {
                         latitude.abs() <= 90.0
                             && longitude.abs() <= 180.0
                             && (MIN_RIVER_WIDTH_M..=MAX_RIVER_WIDTH_M).contains(width)
-                    }),
-                "{id}: river {} has bad points or width",
+                    })
+                    && river
+                        .bed_m
+                        .map_or(true, |bed| (MIN_CANAL_BED_M..=MAX_CANAL_BED_M)
+                            .contains(&bed)),
+                "{id}: river {} has bad points, width or bed",
                 river.id
             );
         }

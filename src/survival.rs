@@ -340,6 +340,8 @@ mod tests {
             vehicle: None,
             visible_m: None,
             readable: false,
+            harvest: None,
+            collision_radius_m: None,
         }
     }
 
